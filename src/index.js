@@ -1192,7 +1192,6 @@ const ADMIN_HTML = `<!DOCTYPE html>
     <h2>Webhook 接收地址</h2>
     <div class="row"><code id="pushurl">载入后显示</code>
       <button class="ghost" onclick="copyUrl()">复制</button></div>
-    <div class="hint">把上面的地址填到任何支持自定义 Webhook 的服务里即可 —— 三月七小助手（设置 → 消息推送 → Webhook）、Uptime Kuma、Grafana、青龙面板、CI 通知、你自己的脚本都行。本服务自适应 JSON / multipart / 表单 / 纯文本 / GET 参数，发送端一般不用改任何东西。</div>
   </div>
 
   <div class="card">
