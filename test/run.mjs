@@ -13,7 +13,7 @@ const TMP = path.join(__dirname, '_worker_under_test.mjs');
 
 // 复制一份并额外导出内部函数，便于直接断言
 fs.writeFileSync(TMP, fs.readFileSync(SRC, 'utf8')
-  + '\nexport { md5, parseIncoming, makeSession, verifySession, sealConfig, unsealConfig, isSensitiveField, renderTemplate, applyMessageTemplate, detectGroupByRules, targetGroups, checkSecret, groupFromUrl };\n');
+  + '\nexport { md5, parseIncoming, makeSession, verifySession, sealConfig, unsealConfig, isSensitiveField, renderTemplate, extractNums, applyTitleRules, applyMessageTemplate, detectGroupByRules, targetGroups, checkSecret, groupFromUrl };\n');
 const mod = await import('file://' + TMP.replace(/\\/g, '/'));
 const worker = mod.default;
 
@@ -683,6 +683,42 @@ section('C1 全局消息模板');
   check('模板换行被还原为真实换行', out.content.includes('\n') && out.content.startsWith('[') && out.content.includes('—— push.example.workers.dev'), JSON.stringify(out.content));
   check('模板重算 text 保留标题', out.text.startsWith('构建通知\n') && out.text.includes('v2 已发布'));
   check('模板不修改原对象', msg.content === 'v2 已发布');
+}
+
+// ---------------- C1b 标题规则 ----------------
+section('C1b 标题规则（{num} 抓数字）');
+{
+  const nums = mod.extractNums('Price is below 47472.43 (at 47466.44)');
+  check('{num} 抓第一个数字', nums.num === '47472.43', JSON.stringify(nums));
+  check('{num2} 抓第二个数字', nums.num2 === '47466.44', JSON.stringify(nums));
+  check('无数字返回空对象', Object.keys(mod.extractNums('无数字')).length === 0);
+
+  const rules = 'below => 价格低于{num}\nabove => 价格高于{num}';
+  const msgB = { title: '推送通知', content: 'Price is below 47472.43 (at 47466.44)', text: '推送通知\nPrice is below 47472.43 (at 47466.44)' };
+  const outB = mod.applyTitleRules(msgB, { titleRules: rules }, ORIGIN);
+  check('below 命中 → 价格低于47472.43', outB.title === '价格低于47472.43', outB.title);
+  check('标题规则重算 text', outB.text === '价格低于47472.43\nPrice is below 47472.43 (at 47466.44)', outB.text);
+  const msgA = { title: '推送通知', content: 'Price is above 47499.11 (at 47502.13)', text: '' };
+  check('above 命中 → 价格高于47499.11', mod.applyTitleRules(msgA, { titleRules: rules }, ORIGIN).title === '价格高于47499.11');
+  const msgNone = { title: '普通', content: 'hello world', text: '' };
+  check('都不命中保持原标题', mod.applyTitleRules(msgNone, { titleRules: rules }, ORIGIN).title === '普通');
+  check('无规则时不改动', mod.applyTitleRules(msgB, {}, ORIGIN) === msgB);
+  check('下划线箭头也支持', mod.applyTitleRules(msgB, { titleRules: 'below -> 低位{num}' }, ORIGIN).title === '低位47472.43');
+
+  // 端到端：标题规则 + 正文模板组合，标题规则先于正文模板生效
+  const kv = fakeKV();
+  installFetch(); seen.length = 0;
+  await kv.put('config', JSON.stringify({
+    targets: [{ id: 'x', name: 'X', type: 'custom', enabled: true, config: { url: 'https://custom.example.com/t', body: '{title}|{content}', body_type: 'text' } }],
+    settings: { titleRules: 'below => 价格低于{num}', msgTemplate: '【{time}】{title}' },
+  }));
+  await worker.fetch(new Request(`${ORIGIN}/push/${SECRET}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: '推送通知', content: 'Price is below 47472.43 (at 47466.44)' }) }), makeEnv(kv));
+  const sent = seen.find((s) => s.url.includes('/t'));
+  check('端到端：投递载荷含规则生成的标题', sent && String(sent.body).includes('价格低于47472.43') && String(sent.body).includes('【'), sent && String(sent.body));
+
+  // 日志必须记录改写后的标题（而不是原始"推送通知"）
+  const stLog = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state?key=${ADMIN}`), makeEnv(kv))).json();
+  check('日志记录改写后的标题', stLog.logs[0] && stLog.logs[0].title.includes('价格低于47472.43'), stLog.logs[0] && stLog.logs[0].title);
 }
 
 // ---------------- C2 分组路由 ----------------

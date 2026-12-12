@@ -701,7 +701,7 @@ function safeJson(s) {
 const KEY_CONFIG = 'config';
 const KEY_LOGS = 'logs';
 
-const DEFAULT_SETTINGS = { hostImage: true, imageTtl: 3600, maxLogs: 50, msgTemplate: '', routeRules: '' };
+const DEFAULT_SETTINGS = { hostImage: true, imageTtl: 3600, maxLogs: 50, msgTemplate: '', routeRules: '', titleRules: '' };
 
 async function loadConfig(env) {
   let raw = null;
@@ -825,11 +825,39 @@ async function parseIncoming(request) {
 
 // 模板占位符：正文 {content} / 标题 {title} / 合并文本 {text}，
 // 时间按北京时间（Asia/Shanghai）取，来源 {from} 为入站 Host。
+// {num} / {num2} / {num3} … 是从正文按顺序抓到的第 1/2/3 个数字。
 function renderTemplate(str, vars) {
-  return String(str == null ? '' : str).replace(/\{(title|content|text|date|time|datetime|timestamp|host|from)\}/g, (_, k) => {
+  return String(str == null ? '' : str).replace(/\{(title|content|text|date|time|datetime|timestamp|host|from|num\d*)\}/g, (_, k) => {
     const v = vars[k];
     return v == null ? '' : String(v);
   });
+}
+
+// 从正文按顺序抓数字（含负数与小数），用于 {num} {num2} … 占位符。
+function extractNums(content) {
+  const found = String(content || '').match(/-?\d+(?:\.\d+)?/g) || [];
+  const vars = {};
+  found.forEach((n, i) => { vars['num' + (i + 1)] = n; });
+  if (found.length) vars.num = found[0];
+  return vars;
+}
+
+// 标题规则：每行 "关键词 => 标题模板"，第一个命中（含关键词）的规则生效。
+// 模板走 renderTemplate，因此能用 {num} 抓正文里的价格等数字。都不命中则保持原标题。
+function applyTitleRules(msg, settings, origin) {
+  const rules = String((settings && settings.titleRules) || '').trim();
+  if (!rules) return msg;
+  const hay = `${msg.title || ''}\n${msg.content || ''}`.toLowerCase();
+  const vars = { ...nowVars(msg, origin), ...extractNums(msg.content) };
+  for (const line of rules.split(/\r?\n/)) {
+    const parts = line.split(/=>|->/).map((s) => s.trim());
+    if (parts.length < 2 || !parts[0] || !parts[1]) continue;
+    if (hay.includes(parts[0].toLowerCase())) {
+      const title = renderTemplate(parts.slice(1).join('=>'), vars).trim();
+      if (title) return { ...msg, title, text: [title, msg.content || ''].filter(Boolean).join('\n') };
+    }
+  }
+  return msg;
 }
 
 function nowVars(msg, origin) {
@@ -899,6 +927,9 @@ async function fanOut(env, msg, origin, explicitGroup) {
   // 「通用转发」的默认载荷也能带上标题（它不做 title 兜底，会原样发出空串）。
   // 刻意不重算 msg.text —— 正文保持发送端原样，不会凭空多出一行标题。
   if (!msg.title) msg.title = DEFAULT_TITLE;
+  // 标题规则（如 below => 价格低于{num}）先套用，生成有意义的标题；
+  // 之后正文模板里的 {title} 就能拿到这个新标题。
+  msg = applyTitleRules(msg, cfg.settings, origin);
   // 全局正文模板在兜底标题之后套用，让模板里的 {title} 也能拿到兜底值。
   msg = applyMessageTemplate(msg, cfg.settings, origin);
 
@@ -938,6 +969,7 @@ async function fanOut(env, msg, origin, explicitGroup) {
     summary: { total: out.length, ok: okCount, failed: out.length - okCount },
     hosted,
     group,
+    msg, // 返回经过标题规则/正文模板处理后的最终消息，供日志记录
   };
 }
 
@@ -1125,7 +1157,7 @@ export default {
       if (!msg.text && !msg.image) return json({ ok: false, error: 'empty message' }, 400);
 
       const explicitGroup = groupFromUrl(url, prefix);
-      const { out, summary, hosted, group } = await fanOut(env, msg, origin, explicitGroup);
+      const { out, summary, hosted, group, msg: finalMsg } = await fanOut(env, msg, origin, explicitGroup);
       // 日志属于旁路能力，不能影响投递结果。Cloudflare KV 对同一个 key 有
       // 「每秒最多写 1 次」的限制，告警密集时 logs 这个 key 必然被限流。
       // 此时消息其实已经发出去了，若让异常冒出去会返回 500，发送端会误判
@@ -1133,10 +1165,10 @@ export default {
       try {
         await appendLog(env, {
           at: new Date().toISOString(),
-          title: clip(msg.title, 80),
-          content: clip(msg.content, 200),
-          hasImage: !!msg.image,
-          imageBytes: msg.image ? msg.image.bytes.length : 0,
+          title: clip(finalMsg.title, 80),
+          content: clip(finalMsg.content, 200),
+          hasImage: !!finalMsg.image,
+          imageBytes: finalMsg.image ? finalMsg.image.bytes.length : 0,
           group: group || '',
           summary,
           results: out,
@@ -1242,6 +1274,14 @@ const ADMIN_HTML = `<!DOCTYPE html>
   .ok{color:var(--ok)}.err{color:var(--err)}
   .hint{font-size:12px;color:var(--dim);margin-top:6px}
   code{background:#f0f2f5;padding:1px 5px;border-radius:4px;font-size:12px;word-break:break-all}
+  details{border:1px solid var(--line);border-radius:8px;margin-top:12px;background:#fafbfc}
+  details summary{cursor:pointer;padding:10px 12px;font-size:13px;color:var(--pri);font-weight:500;user-select:none}
+  details .ref{padding:0 12px 12px}
+  .ref table{width:100%;border-collapse:collapse;font-size:12px}
+  .ref th,.ref td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+  .ref th{color:var(--dim);font-weight:600}
+  .ref code{white-space:nowrap}
+  .ref .eg{color:var(--dim)}
   dialog{border:1px solid var(--line);border-radius:12px;padding:0;max-width:620px;width:92%}
   dialog::backdrop{background:rgba(0,0,0,.35)}
   .dlg-h{padding:14px 18px;border-bottom:1px solid var(--line);font-weight:600}
@@ -1291,15 +1331,45 @@ const ADMIN_HTML = `<!DOCTYPE html>
   <div class="card">
     <h2>消息模板与路由</h2>
     <div class="grid">
+      <label>标题规则</label>
+      <div><textarea id="set_titlerules" placeholder="每行一条：关键词 => 标题模板&#10;例如：below => 价格低于{num}&#10;      above => 价格高于{num}"></textarea>
+        <div class="hint">标题/正文命中关键词时，按模板重写标题（{num} 从正文抓数字）；都不命中则保持原标题。留空不启用。</div>
+      </div>
       <label>正文模板</label>
       <div><textarea id="set_tpl" placeholder="留空 = 保持发送端原文。例：{time} {title}\n{content}\n—— 来自 {from}"></textarea>
-        <div class="hint">占位符：{title} {content} {text} {date} {time} {datetime} {timestamp} {from}。\n 表示换行。对所有目标生效。</div>
+        <div class="hint">按模板重新排版正文，对所有目标生效。\n 表示换行。留空不启用。</div>
       </div>
       <label>关键词路由</label>
       <div><textarea id="set_rules" placeholder="每行一条：关键词 => 分组名&#10;例如：告警 => 运营群"></textarea>
         <div class="hint">入站标题/正文命中关键词时，只推给该分组的目标；留空则全量推送。URL 里显式指定的分组优先。</div>
       </div>
     </div>
+    <details>
+      <summary>占位符速查表 · 点开查看怎么用</summary>
+      <div class="ref">
+        <table>
+          <tr><th>占位符</th><th>说明</th><th>示例结果</th></tr>
+          <tr><td><code>{title}</code></td><td>原标题（未给时是「推送通知」）</td><td class="eg">推送通知</td></tr>
+          <tr><td><code>{content}</code></td><td>通知正文</td><td class="eg">Price is below 47472.43…</td></tr>
+          <tr><td><code>{text}</code></td><td>标题 + 换行 + 正文</td><td class="eg">含换行，别放 JSON 字符串里</td></tr>
+          <tr><td><code>{num}</code></td><td>正文里第 1 个数字</td><td class="eg">47472.43</td></tr>
+          <tr><td><code>{num2}</code></td><td>正文里第 2 个数字</td><td class="eg">47466.44</td></tr>
+          <tr><td><code>{num3}…</code></td><td>第 3 个及以后的数字</td><td class="eg">依次抓取</td></tr>
+          <tr><td><code>{date}</code></td><td>日期（北京时间）</td><td class="eg">2026-12-12</td></tr>
+          <tr><td><code>{time}</code></td><td>时分秒（北京时间）</td><td class="eg">09:30:22</td></tr>
+          <tr><td><code>{datetime}</code></td><td>日期 + 时间</td><td class="eg">2026-12-12 09:30:22</td></tr>
+          <tr><td><code>{timestamp}</code></td><td>Unix 秒级时间戳</td><td class="eg">1765503022</td></tr>
+          <tr><td><code>{from}</code> / <code>{host}</code></td><td>入站请求的域名</td><td class="eg">push.benttey.de5.net</td></tr>
+          <tr><td><code>\n</code></td><td>换行符</td><td class="eg">拆成多行</td></tr>
+        </table>
+        <div class="hint" style="line-height:1.9">
+          <b>标题规则怎么填</b>：每行「关键词 =&gt; 标题模板」，正文含关键词即命中。<br>
+          例：<code>below =&gt; 价格低于{num}</code> 配合正文 <code>Price is below 47472.43 (at 47466.44)</code>，得到标题 <b>价格低于47472.43</b>。<br>
+          <b>分组路由怎么填</b>：每行「关键词 =&gt; 分组名」，命中后只推给该分组目标。<br>
+          规则之间用 <code>=&gt;</code> 或 <code>-&gt;</code> 分隔；留空即关闭对应功能。
+        </div>
+      </div>
+    </details>
     <div class="row" style="margin-top:12px"><button onclick="saveSettings()">保存设置</button></div>
   </div>
 
@@ -1345,6 +1415,7 @@ async function boot(){
     if(!r.ok) throw new Error('HTTP '+r.status);
     STATE=await r.json();
     document.getElementById('pushurl').textContent=location.origin+STATE.pushPath;
+    document.getElementById('set_titlerules').value=STATE.settings.titleRules||'';
     document.getElementById('set_tpl').value=STATE.settings.msgTemplate||'';
     document.getElementById('set_rules').value=STATE.settings.routeRules||'';
     var sel=document.getElementById('f_type');
@@ -1429,7 +1500,7 @@ function collect(){
           enabled:document.getElementById('f_enabled').value==='1',groups:g,config:cfg};
 }
 async function saveSettings(){
-  var body={msgTemplate:document.getElementById('set_tpl').value,routeRules:document.getElementById('set_rules').value};
+  var body={titleRules:document.getElementById('set_titlerules').value,msgTemplate:document.getElementById('set_tpl').value,routeRules:document.getElementById('set_rules').value};
   var r=await fetch(api('settings'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   if(r.status===401){location.href='/login';return}
   if(r.ok){STATE.settings=Object.assign(STATE.settings,body);setMsg('设置已保存','ok')}
