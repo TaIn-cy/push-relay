@@ -13,7 +13,7 @@ const TMP = path.join(__dirname, '_worker_under_test.mjs');
 
 // 复制一份并额外导出内部函数，便于直接断言
 fs.writeFileSync(TMP, fs.readFileSync(SRC, 'utf8')
-  + '\nexport { md5, parseIncoming, makeSession, verifySession, sealConfig, unsealConfig, isSensitiveField, renderTemplate, extractNums, applyTitleRules, applyMessageTemplate, detectGroupByRules, targetGroups, checkSecret, groupFromUrl };\n');
+  + '\nexport { md5, parseIncoming, makeSession, verifySession, sealConfig, unsealConfig, isSensitiveField, renderTemplate, extractNums, applyTitleRules, applyMessageTemplate, detectGroupByRules, targetGroups, checkSecret, matchKey, groupFromUrl };\n');
 const mod = await import('file://' + TMP.replace(/\\/g, '/'));
 const worker = mod.default;
 
@@ -792,6 +792,84 @@ function fakeKVWithCfg(targets, settings) {
   const kv = fakeKV();
   kv.put('config', JSON.stringify({ targets, settings }));
   return kv;
+}
+
+// ---------------- 多密钥 ----------------
+section('多密钥：鉴权 / 隔离配置 / 管理');
+{
+  const KEYS = [
+    { id: 'k1', name: '价格监控', secret: 'key_price_aaa', enabled: true, groups: '', msgTemplate: '【价格】{content}', titleRules: 'below => 低于{num}', routeRules: '' },
+    { id: 'k2', name: '告警专用', secret: 'key_alert_bbb', enabled: true, groups: '告警', msgTemplate: '', titleRules: '', routeRules: '' },
+    { id: 'k3', name: '停用密钥', secret: 'key_off_ccc', enabled: false, groups: '', msgTemplate: '', titleRules: '', routeRules: '' },
+  ];
+  const targets = [
+    { id: 'd', name: '默认', type: 'custom', enabled: true, groups: [], config: { url: 'https://custom.example.com/mk_default', body: '{content}', body_type: 'text' } },
+    { id: 'a', name: '告警', type: 'custom', enabled: true, groups: ['告警'], config: { url: 'https://custom.example.com/mk_alert', body: '{content}', body_type: 'text' } },
+  ];
+  // 全局配置带模板，用于验证"新密钥填了模板则用自己、留空才继承"
+  const cfg = { targets, settings: { msgTemplate: '【全局】{content}' }, keys: KEYS };
+
+  // matchKey 纯函数级
+  const env0 = makeEnv(fakeKV());
+  const post = (path, secret, body) => new Request(`${ORIGIN}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Push-Secret': secret || '' }, body: JSON.stringify(body || { title: 'T', content: 'C' }) });
+  const uMain = new URL(`${ORIGIN}/push/${SECRET}`);
+  check('主密钥命中 __main__', (() => { const m = mod.matchKey(env0, new Request(uMain), uMain, '/push/', KEYS); return m && m.__main__ === true; })());
+  const uK1 = new URL(`${ORIGIN}/push/key_price_aaa`);
+  check('自定义密钥命中并返回配置', (() => { const m = mod.matchKey(env0, new Request(uK1), uK1, '/push/', KEYS); return m && m.id === 'k1' && m.msgTemplate === '【价格】{content}'; })());
+  const uK3 = new URL(`${ORIGIN}/push/key_off_ccc`);
+  check('停用密钥被 matchKey 拒绝', mod.matchKey(env0, new Request(uK3), uK3, '/push/', KEYS) === null);
+  const uWrong = new URL(`${ORIGIN}/push/nope`);
+  check('未知密钥被拒', mod.matchKey(env0, new Request(uWrong), uWrong, '/push/', KEYS) === null);
+  check('checkSecret 传 keys 时认自定义密钥', mod.checkSecret(env0, new Request(uK1), uK1, '/push/', KEYS) === true);
+  check('checkSecret 不传 keys 时仍只认主密钥（兼容）', mod.checkSecret(env0, new Request(uK1), uK1, '/push/') === false);
+
+  // 端到端：不同密钥独立模板
+  const kv = fakeKV();
+  await kv.put('config', JSON.stringify(cfg));
+  const env = makeEnv(kv);
+
+  seen.length = 0;
+  const rMain = await worker.fetch(post(`/push/${SECRET}`), env);
+  const jMain = await rMain.json();
+  check('主密钥仍用全局模板（历史行为不回归）', seen.some((s) => String(s.body).includes('【全局】')), JSON.stringify(seen.map((s) => s.body)));
+  check('主密钥响应 key=主密钥', jMain.key === '主密钥', String(jMain.key));
+
+  seen.length = 0;
+  const rK1 = await worker.fetch(post('/push/key_price_aaa', '', { title: '推送通知', content: 'Price is below 47472.43' }), env);
+  const jK1 = await rK1.json();
+  check('密钥k1使用自己的正文模板（非全局）', seen.some((s) => String(s.body).includes('【价格】') && !String(s.body).includes('【全局】')), JSON.stringify(seen.map((s) => s.body)));
+  const stateAfter = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state?key=${ADMIN}`), env)).json();
+  check('密钥k1标题规则生效（日志记录改写后标题）', stateAfter.logs[0] && stateAfter.logs[0].title === '低于47472.43', stateAfter.logs[0] && stateAfter.logs[0].title);
+  check('日志记录密钥来源', stateAfter.logs[0] && stateAfter.logs[0].keyName === '价格监控', stateAfter.logs[0] && stateAfter.logs[0].keyName);
+  check('响应回传密钥名', jK1.key === '价格监控', String(jK1.key));
+
+  seen.length = 0;
+  const rK2 = await worker.fetch(post('/push/key_alert_bbb'), env);
+  const jK2 = await rK2.json();
+  check('密钥默认分组生效（只发告警目标）', jK2.summary.total === 1 && jK2.group === '告警', JSON.stringify(jK2.summary) + ' group=' + jK2.group);
+  check('默认分组下默认目标未被调用', !seen.some((s) => s.url.includes('mk_default')), JSON.stringify(seen.map((s) => s.url)));
+
+  seen.length = 0;
+  const rOff = await worker.fetch(post('/push/key_off_ccc'), env);
+  check('停用密钥推送被拒 403', rOff.status === 403, String(rOff.status));
+  check('被拒时无投递请求', seen.length === 0);
+
+  // query/header 传密钥也能命中
+  seen.length = 0;
+  const rQuery = await worker.fetch(new Request(`${ORIGIN}/push/x?token=key_price_aaa`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: 'T', content: 'C' }) }), env);
+  check('query token 传自定义密钥可用', rQuery.status === 200 && (await rQuery.json()).key === '价格监控', String(rQuery.status));
+
+  // 管理 API：保存密钥、加密落库、state 返回
+  const kv2 = fakeKV();
+  await kv2.put('config', JSON.stringify({ targets: [], settings: {} }));
+  const e2 = makeEnv(kv2);
+  const save = await worker.fetch(new Request(`${ORIGIN}/admin/api/keys?key=${ADMIN}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keys: [KEYS[0]] }) }), e2);
+  check('密钥保存接口成功', (await save.json()).ok === true);
+  const rawStored = await kv2.get('config', 'json');
+  check('密钥 secret 加密落库（不出现明文）', !JSON.stringify(rawStored).includes('key_price_aaa'), JSON.stringify(rawStored).slice(0, 80));
+  const st2 = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state?key=${ADMIN}`), e2)).json();
+  check('state 返回解密后的密钥数组', st2.keys.length === 1 && st2.keys[0].secret === 'key_price_aaa', JSON.stringify(st2.keys));
+  check('落库密文不含密钥明文', !JSON.stringify(rawStored).includes('key_price_aaa'), JSON.stringify(rawStored).slice(0, 100));
 }
 
 // ---------------- 汇报 ----------------

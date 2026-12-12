@@ -702,6 +702,9 @@ const KEY_CONFIG = 'config';
 const KEY_LOGS = 'logs';
 
 const DEFAULT_SETTINGS = { hostImage: true, imageTtl: 3600, maxLogs: 50, msgTemplate: '', routeRules: '', titleRules: '' };
+// 单个推送密钥的独立配置（叠加在全局 settings 之上）。主密钥用 PUSH_SECRET 环境变量 + 全局 settings，
+// 不进这个数组；这里只放用户额外添加的密钥，因此旧配置没有此字段时完全兼容。
+const DEFAULT_KEY_FIELDS = { name: '', enabled: true, groups: '', msgTemplate: '', titleRules: '', routeRules: '' };
 
 async function loadConfig(env) {
   let raw = null;
@@ -719,6 +722,10 @@ async function loadConfig(env) {
     cfg = { targets: [], settings: {} };
   }
   cfg.targets = Array.isArray(cfg.targets) ? cfg.targets : [];
+  cfg.keys = Array.isArray(cfg.keys) ? cfg.keys : []; // 多密钥：旧配置无此字段时视为空
+  cfg.keys = cfg.keys
+    .filter((k) => k && typeof k === 'object' && k.secret)
+    .map((k) => ({ ...DEFAULT_KEY_FIELDS, ...k, secret: String(k.secret) }));
   cfg.settings = { ...DEFAULT_SETTINGS, ...(cfg.settings || {}) };
   return cfg;
 }
@@ -914,11 +921,22 @@ function targetGroups(target) {
 
 // ============================ 扇出 ============================
 
-async function fanOut(env, msg, origin, explicitGroup) {
+// keyCfg 是本次推送命中的密钥对象（含独立 msgTemplate/titleRules/routeRules/groups），
+// 主密钥传 null —— 此时完全沿用全局 settings，保持历史行为零回归。
+async function fanOut(env, msg, origin, explicitGroup, keyCfg) {
   const cfg = await loadConfig(env);
-  // 未指定分组时全量扇出（保持历史行为）；指定后只发匹配的分组。
-  // 关键词规则是可选增强：URL 里显式指定的分组优先。
-  const group = String(explicitGroup || '').trim() || detectGroupByRules(msg, cfg.settings);
+  // 构造本次生效的设置：平台级项（图片托管/日志上限）始终用全局；
+  // 三项消息配置若密钥有定义（含空串=关闭）则用密钥自己的，否则继承全局。
+  const eff = keyCfg ? {
+    ...cfg.settings,
+    ...(keyCfg.msgTemplate !== undefined ? { msgTemplate: keyCfg.msgTemplate } : {}),
+    ...(keyCfg.titleRules !== undefined ? { titleRules: keyCfg.titleRules } : {}),
+    ...(keyCfg.routeRules !== undefined ? { routeRules: keyCfg.routeRules } : {}),
+  } : cfg.settings;
+  // 分组优先级：URL 显式指定 > 密钥默认分组 > 关键词规则 > 全量（历史行为）。
+  const group = String(explicitGroup || '').trim()
+    || String((keyCfg && keyCfg.groups) || '').trim()
+    || detectGroupByRules(msg, eff);
   let targets = cfg.targets.filter((t) => t.enabled !== false);
   if (group) targets = targets.filter((t) => targetGroups(t).includes(group));
   const hosted = [];
@@ -929,9 +947,9 @@ async function fanOut(env, msg, origin, explicitGroup) {
   if (!msg.title) msg.title = DEFAULT_TITLE;
   // 标题规则（如 below => 价格低于{num}）先套用，生成有意义的标题；
   // 之后正文模板里的 {title} 就能拿到这个新标题。
-  msg = applyTitleRules(msg, cfg.settings, origin);
-  // 全局正文模板在兜底标题之后套用，让模板里的 {title} 也能拿到兜底值。
-  msg = applyMessageTemplate(msg, cfg.settings, origin);
+  msg = applyTitleRules(msg, eff, origin);
+  // 正文模板在兜底标题之后套用，让模板里的 {title} 也能拿到兜底值。
+  msg = applyMessageTemplate(msg, eff, origin);
 
   const ctx = {
     origin,
@@ -975,15 +993,37 @@ async function fanOut(env, msg, origin, explicitGroup) {
 
 // ============================ 路由 ============================
 
-function checkSecret(env, request, url, pathPrefix) {
-  const secret = env.PUSH_SECRET;
-  if (!secret) return true; // 未设置则不校验（不建议）
-  // 路径第一段是密钥，后续段是可选分组：/push/<secret>/<group>
+// 从各处提取候选密钥：路径第一段（/push/<secret>/<group>）、query、header、Bearer。
+function secretCandidates(request, url, pathPrefix) {
   const fromPath = pathPrefix ? url.pathname.slice(pathPrefix.length).replace(/^\/+/, '').split('/')[0] : '';
   const fromQuery = url.searchParams.get('token') || url.searchParams.get('key') || '';
   const fromHeader = request.headers.get('X-Push-Secret') || '';
   const fromAuth = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
-  return [fromPath, fromQuery, fromHeader, fromAuth].some((v) => v && v === secret);
+  return [fromPath, fromQuery, fromHeader, fromAuth].filter(Boolean);
+}
+
+// 匹配本次推送使用的密钥。返回：
+//   - { __main__: true }  命中主密钥（PUSH_SECRET 环境变量），沿用全局配置
+//   - 自定义密钥对象        命中 cfg.keys 中的某项，使用其独立配置
+//   - null                 未匹配（应 403）
+// keys 由调用方从已解密的配置传入，保持同步（checkSecret 有大量同步调用方）。
+function matchKey(env, request, url, pathPrefix, keys) {
+  const candidates = secretCandidates(request, url, pathPrefix);
+  const main = env.PUSH_SECRET;
+  const list = Array.isArray(keys) ? keys : [];
+  for (const v of candidates) {
+    if (main && v === main) return { __main__: true };
+    const hit = list.find((k) => k && k.enabled !== false && k.secret === v);
+    if (hit) return hit;
+  }
+  // 主密钥未设置且没有任何自定义密钥：历史行为为不校验（兼容旧部署）。
+  if (!main && !list.length) return { __main__: true };
+  return null;
+}
+
+// 保留同步布尔签名（兼容既有调用方与测试）：keys 可选，不传则只认主密钥。
+function checkSecret(env, request, url, pathPrefix, keys) {
+  return !!matchKey(env, request, url, pathPrefix, keys);
 }
 
 // 从路径第二段或 ?group= 取目标分组；解码并做基本清洗。
@@ -1092,7 +1132,30 @@ export default {
           Object.entries(ADAPTERS).map(([k, v]) => [k, { label: v.label, image: v.image,
             fields: v.fields.map((f) => ({ ...f, sensitive: isSensitiveField(f.key) })) }])
         );
-        return json({ targets: cfg.targets, settings: cfg.settings, types, logs, pushPath: `/push/${env.PUSH_SECRET || '<未设置密钥>'}` });
+        return json({
+          targets: cfg.targets, settings: cfg.settings, types, logs, keys: cfg.keys,
+          pushPath: `/push/${env.PUSH_SECRET || '<未设置密钥>'}`,
+        });
+      }
+      // 多密钥：保存自定义密钥数组（规范化字段，密钥 secret 保留原样，整包加密由 saveConfig 负责）
+      if (url.pathname === '/admin/api/keys' && request.method === 'POST') {
+        const body = await request.json();
+        const list = Array.isArray(body.keys) ? body.keys : cfg.keys;
+        cfg.keys = list
+          .filter((k) => k && typeof k === 'object' && k.secret)
+          .map((k) => {
+            const out = { ...DEFAULT_KEY_FIELDS };
+            out.id = String(k.id || Math.random().toString(36).slice(2, 10));
+            out.secret = String(k.secret).trim();
+            out.name = String(k.name || '').slice(0, 60);
+            out.enabled = k.enabled !== false;
+            ['groups', 'msgTemplate', 'titleRules', 'routeRules'].forEach((f) => {
+              if (k[f] !== undefined && k[f] !== null) out[f] = String(k[f]);
+            });
+            return out;
+          });
+        await saveConfig(env, cfg);
+        return json({ ok: true, keys: cfg.keys });
       }
       if (url.pathname === '/admin/api/targets' && request.method === 'POST') {
         const body = await request.json();
@@ -1145,7 +1208,9 @@ export default {
     // 推送入口：/push/<secret>
     const prefix = routePushPath(url.pathname);
     if (prefix) {
-      if (!checkSecret(env, request, url, prefix)) {
+      const cfg = await loadConfig(env);
+      const keyCfg = matchKey(env, request, url, prefix, cfg.keys);
+      if (!keyCfg) {
         return json({ ok: false, error: 'forbidden: bad or missing secret' }, 403);
       }
       let msg;
@@ -1157,7 +1222,7 @@ export default {
       if (!msg.text && !msg.image) return json({ ok: false, error: 'empty message' }, 400);
 
       const explicitGroup = groupFromUrl(url, prefix);
-      const { out, summary, hosted, group, msg: finalMsg } = await fanOut(env, msg, origin, explicitGroup);
+      const { out, summary, hosted, group, msg: finalMsg } = await fanOut(env, msg, origin, explicitGroup, keyCfg);
       // 日志属于旁路能力，不能影响投递结果。Cloudflare KV 对同一个 key 有
       // 「每秒最多写 1 次」的限制，告警密集时 logs 这个 key 必然被限流。
       // 此时消息其实已经发出去了，若让异常冒出去会返回 500，发送端会误判
@@ -1170,13 +1235,14 @@ export default {
           hasImage: !!finalMsg.image,
           imageBytes: finalMsg.image ? finalMsg.image.bytes.length : 0,
           group: group || '',
+          keyName: keyCfg.__main__ ? '主密钥' : (keyCfg.name || '自定义密钥'),
           summary,
           results: out,
         });
       } catch (e) {
         console.warn('appendLog failed (不影响投递):', String(e && e.message || e));
       }
-      return json({ ok: summary.failed === 0, summary, results: out, hosted: hosted.length, group: group || '' });
+      return json({ ok: summary.failed === 0, summary, results: out, hosted: hosted.length, group: group || '', key: keyCfg.__main__ ? '主密钥' : (keyCfg.name || '自定义密钥') });
     }
 
     // 根路径：已登录进控制台，否则去登录页
@@ -1320,6 +1386,15 @@ const ADMIN_HTML = `<!DOCTYPE html>
   </div>
 
   <div class="card">
+    <h2>推送密钥 <span id="keycnt" class="pill"></span></h2>
+    <div class="hint" style="margin-bottom:10px">每个密钥可独立配置目标分组 / 标题规则 / 正文模板 / 关键词路由。主密钥使用下方「消息模板与路由」的全局配置。</div>
+    <div id="keys"></div>
+    <div class="row" style="margin-top:12px">
+      <button onclick="openKeyAdd()">+ 添加密钥</button>
+    </div>
+  </div>
+
+  <div class="card">
     <h2>推送目标 <span id="cnt" class="pill"></span></h2>
     <div id="targets"></div>
     <div class="row" style="margin-top:14px">
@@ -1400,8 +1475,35 @@ const ADMIN_HTML = `<!DOCTYPE html>
   </div>
 </dialog>
 
+<dialog id="keydlg">
+  <div class="dlg-h" id="keyDlgTitle">添加密钥</div>
+  <div class="dlg-b">
+    <div class="grid">
+      <label>名称</label><input id="k_name" placeholder="例如：价格监控（留空自动生成）">
+      <label>密钥</label>
+      <div class="pw"><input id="k_secret" placeholder="推送时使用的密钥" autocomplete="off"><button type="button" class="ghost" onclick="genSecret()">生成</button></div>
+      <label>启用</label><select id="k_enabled"><option value="1">启用</option><option value="0">停用</option></select>
+      <label>默认分组</label><input id="k_groups" placeholder="例如：告警（留空=全量；可用 /push/密钥/分组 临时指定）">
+      <label>标题规则</label>
+      <div><textarea id="k_titlerules" placeholder="每行：关键词 => 标题模板&#10;例：below => 价格低于{num}"></textarea>
+        <div class="hint">留空=继承全局；填内容=只用本密钥规则（清空即关闭）。{num} 抓正文数字。</div></div>
+      <label>正文模板</label>
+      <div><textarea id="k_tpl" placeholder="例：【{time}】{title}\n{content}"></textarea>
+        <div class="hint">留空=继承全局；填内容=只用本密钥模板（清空即关闭）。\n 换行。</div></div>
+      <label>关键词路由</label>
+      <div><textarea id="k_rules" placeholder="每行：关键词 => 分组名"></textarea>
+        <div class="hint">留空=继承全局；填内容=只用本密钥规则（清空即关闭）。</div></div>
+    </div>
+    <div class="hint" style="margin-top:10px">三项配置留空表示继承全局设置；一旦填入内容则本密钥独立使用（即使内容清空也是"关闭"，不会回退全局）。占位符用法见控制台下方速查表。</div>
+  </div>
+  <div class="dlg-f">
+    <button class="ghost" onclick="keydlg.close()">取消</button>
+    <button onclick="saveKey()">保存</button>
+  </div>
+</dialog>
+
 <script>
-var STATE=null, EDIT=null, REVEAL={};
+var STATE=null, EDIT=null, KEYEDIT=null, REVEAL={}, KEYREVEAL={};
 function h(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
 function api(q){return '/admin/api/'+q}
 function setMsg(s,cls){var e=document.getElementById('status');e.textContent=s||'';e.className='hint '+(cls||'')}
@@ -1420,8 +1522,8 @@ async function boot(){
     document.getElementById('set_rules').value=STATE.settings.routeRules||'';
     var sel=document.getElementById('f_type');
     sel.innerHTML=Object.keys(STATE.types).map(function(k){return '<option value="'+k+'">'+h(STATE.types[k].label)+'</option>'}).join('');
-    renderTargets(); renderLogs(STATE.logs);
-    setMsg('已载入 · '+STATE.targets.length+' 个目标','ok');
+    renderKeys(); renderTargets(); renderLogs(STATE.logs);
+    setMsg('已载入 · '+STATE.targets.length+' 个目标 / '+((STATE.keys||[]).length+1)+' 个密钥','ok');
   }catch(e){ setMsg('载入失败：'+e.message,'err') }
 }
 
@@ -1453,6 +1555,97 @@ function renderTargets(){
       +'<button class="danger" onclick="del(&quot;'+h(t.id)+'&quot;)">删除</button></div></div>';
   }).join('');
 }
+// ---------- 多密钥管理 ----------
+function keyCfgSummary(k){
+  var parts=[];
+  if(k.groups)parts.push('分组:'+k.groups);
+  if(k.titleRules)parts.push('标题规则');
+  if(k.msgTemplate)parts.push('正文模板');
+  if(k.routeRules)parts.push('路由规则');
+  return parts.length?parts.join(' · '):'继承全局配置';
+}
+function renderKeys(){
+  var box=document.getElementById('keys');
+  var keys=STATE.keys||[];
+  document.getElementById('keycnt').textContent=(keys.length+1)+' 个';
+  var main='<div class="t"><div style="flex:1;min-width:0"><b>主密钥</b>'
+    +'<span class="pill">环境变量</span><span class="pill ok">启用</span>'
+    +'<div class="meta">地址: '+h(location.origin+STATE.pushPath)+'</div>'
+    +'<div class="meta">配置: 继承全局消息模板与路由</div></div>'
+    +'<div class="row"><button class="ghost" onclick="copyMainUrl()">复制地址</button></div></div>';
+  var rows=keys.map(function(k){
+    var show=KEYREVEAL[k.id];
+    var sec=show?k.secret:mask(k.secret);
+    return '<div class="t"><div style="flex:1;min-width:0"><b>'+h(k.name||'未命名密钥')+'</b>'
+      +'<span class="pill '+(k.enabled===false?'err':'ok')+'">'+(k.enabled===false?'停用':'启用')+'</span>'
+      +'<div class="meta">密钥: <code>'+h(sec)+'</code></div>'
+      +'<div class="meta">地址: '+h(location.origin+'/push/'+k.secret)+'</div>'
+      +'<div class="meta">'+h(keyCfgSummary(k))+'</div></div>'
+      +'<div class="row">'
+      +'<button class="ghost" onclick="toggleKeyReveal(&quot;'+h(k.id)+'&quot;)">'+(show?'隐藏':'显示')+'</button>'
+      +'<button class="ghost" onclick="copyKeyUrl(&quot;'+h(k.id)+'&quot;)">复制地址</button>'
+      +'<button class="ghost" onclick="toggleKey(&quot;'+h(k.id)+'&quot;)">'+(k.enabled===false?'启用':'停用')+'</button>'
+      +'<button class="ghost" onclick="openKeyEdit(&quot;'+h(k.id)+'&quot;)">编辑</button>'
+      +'<button class="danger" onclick="delKey(&quot;'+h(k.id)+'&quot;)">删除</button></div></div>';
+  }).join('');
+  box.innerHTML=main+(rows||'<div class="hint" style="padding-top:10px">还没有自定义密钥。主密钥始终可用；添加密钥可给不同来源独立配置路由与模板。</div>');
+}
+function toggleKeyReveal(id){KEYREVEAL[id]=!KEYREVEAL[id];renderKeys()}
+function genSecret(){
+  var a=new Uint8Array(16);(crypto.getRandomValues?crypto.getRandomValues(a):a);
+  var s=Array.from(a).map(function(b){return ('0'+b.toString(16)).slice(-2)}).join('');
+  document.getElementById('k_secret').value=s;
+}
+function openKeyAdd(){
+  KEYEDIT=null;document.getElementById('keyDlgTitle').textContent='添加密钥';
+  ['k_name','k_secret','k_groups','k_titlerules','k_tpl','k_rules'].forEach(function(id){document.getElementById(id).value=''});
+  document.getElementById('k_enabled').value='1';genSecret();keydlg.showModal();
+}
+function openKeyEdit(id){
+  var k=(STATE.keys||[]).find(function(x){return x.id===id});if(!k)return;
+  KEYEDIT=k;document.getElementById('keyDlgTitle').textContent='编辑密钥';
+  document.getElementById('k_name').value=k.name||'';
+  document.getElementById('k_secret').value=k.secret||'';
+  document.getElementById('k_enabled').value=k.enabled===false?'0':'1';
+  document.getElementById('k_groups').value=k.groups||'';
+  document.getElementById('k_titlerules').value=k.titleRules||'';
+  document.getElementById('k_tpl').value=k.msgTemplate||'';
+  document.getElementById('k_rules').value=k.routeRules||'';
+  keydlg.showModal();
+}
+async function saveKey(){
+  var k={
+    name:document.getElementById('k_name').value.trim(),
+    secret:document.getElementById('k_secret').value.trim(),
+    enabled:document.getElementById('k_enabled').value==='1',
+    groups:document.getElementById('k_groups').value.trim(),
+    titleRules:document.getElementById('k_titlerules').value,
+    msgTemplate:document.getElementById('k_tpl').value,
+    routeRules:document.getElementById('k_rules').value,
+    id:(KEYEDIT&&KEYEDIT.id)||''
+  };
+  if(!k.secret){setMsg('密钥不能为空','err');return}
+  var dup=(STATE.keys||[]).some(function(x){return x.secret===k.secret&&x.id!==k.id})||k.secret===STATE.pushPath.replace('/push/','');
+  if(dup){setMsg('密钥与已有密钥重复','err');return}
+  var keys=STATE.keys?STATE.keys.slice():[];
+  if(KEYEDIT){var i=keys.findIndex(function(x){return x.id===KEYEDIT.id});if(i>=0)keys[i]=k;else keys.push(k)}
+  else{k.id=Math.random().toString(36).slice(2,10);keys.push(k)}
+  var r=await fetch(api('keys'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({keys:keys})});
+  if(r.status===401){location.href='/login';return}
+  if(r.ok){var j=await r.json();STATE.keys=j.keys;keydlg.close();renderKeys();setMsg('密钥已保存（加密存储）','ok')}
+  else setMsg('保存失败 HTTP '+r.status,'err');
+}
+async function delKey(id){if(!confirm('确认删除这个密钥？使用它的发送端将立即失效。'))return;
+  var keys=(STATE.keys||[]).filter(function(x){return x.id!==id});
+  var r=await fetch(api('keys'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({keys:keys})});
+  if(r.ok){var j=await r.json();STATE.keys=j.keys;renderKeys();setMsg('已删除','ok')}}
+async function toggleKey(id){
+  var k=(STATE.keys||[]).find(function(x){return x.id===id});if(!k)return;
+  k.enabled=(k.enabled===false);
+  var r=await fetch(api('keys'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({keys:STATE.keys})});
+  if(r.ok){var j=await r.json();STATE.keys=j.keys;renderKeys()}}
+function copyMainUrl(){navigator.clipboard.writeText(location.origin+STATE.pushPath);setMsg('已复制主密钥地址','ok')}
+function copyKeyUrl(id){var k=(STATE.keys||[]).find(function(x){return x.id===id});if(k){navigator.clipboard.writeText(location.origin+'/push/'+k.secret);setMsg('已复制密钥地址','ok')}}
 function hasSensitive(type){var f=(STATE.types[type]||{}).fields||[];return f.some(function(x){return x.sensitive})}
 function toggleReveal(id){var t=STATE.targets.find(function(x){return x.id===id});if(!t)return;var f=(STATE.types[t.type]||{}).fields||[];var any=f.some(function(x){return x.sensitive&&REVEAL[id+'|'+x.key]});f.forEach(function(x){if(x.sensitive)REVEAL[id+'|'+x.key]=!any});renderTargets()}
 
