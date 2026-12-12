@@ -3,10 +3,17 @@ name = "push-relay"
 main = "src/index.js"
 compatibility_date = "2025-06-01"
 
+# 自定义域名（wrangler 会自动建 DNS 记录并签发证书）。
+# workers.dev 在部分网络下不可达，绑自己的域名更稳。
+# 注意：routes 必须放在所有 [section] 之前，否则会被解析成上一个表的字段。
+routes = [
+  { pattern = "push.benttey.de5.net", custom_domain = true }
+]
+
 # 配置存储：推送目标、推送日志、临时图片都放在这个 KV 里
 [[kv_namespaces]]
 binding = "KV"
-id = "REPLACE_WITH_YOUR_KV_ID"
+id = "68597b59047347daa3e04a04d5a3e198"
 
 [vars]
 # 两个敏感值不要写进本文件，用命令注入：
