@@ -1075,45 +1075,36 @@ export default {
 /** 独立登录页：输入 ADMIN_TOKEN，换取签名会话 Cookie */
 const LOGIN_HTML = `<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0f172a">
+<meta name="theme-color" content="#ffffff">
 <title>Push Relay · 登录</title>
 <style>
-  :root{--bg:#0f172a;--card:#1e293b;--line:#334155;--fg:#e2e8f0;--dim:#94a3b8;--pri:#3b82f6;--ok:#22c55e;--err:#f87171}
+  :root{--fg:#1f2328;--dim:#6b7280;--line:#e3e6ea;--pri:#2563eb;--err:#dc2626}
   *{box-sizing:border-box}
   html,body{min-height:100%}
-  body{margin:0;background:linear-gradient(160deg,#0f172a,#1e293b);color:var(--fg);font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;display:flex;align-items:center;justify-content:center;padding:24px 18px;padding-bottom:calc(24px + env(safe-area-inset-bottom))}
-  .wrap{width:100%;max-width:420px}
-  .logo{text-align:center;margin-bottom:26px}
-  .logo .ic{font-size:40px;line-height:1}
-  .logo h1{font-size:20px;margin:12px 0 4px;font-weight:700;letter-spacing:.02em}
-  .logo p{color:var(--dim);font-size:13px;margin:0}
-  .card{background:rgba(30,41,59,.9);border:1px solid var(--line);border-radius:16px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,.3)}
+  body{margin:0;background:#fff;color:var(--fg);font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;display:flex;align-items:center;justify-content:center;padding:24px 18px;padding-bottom:calc(24px + env(safe-area-inset-bottom))}
+  .wrap{width:100%;max-width:380px}
+  h1{font-size:22px;font-weight:600;letter-spacing:-.01em;margin:0 0 24px}
   label{display:block;font-size:13px;color:var(--dim);margin-bottom:8px}
   .pw{display:flex;gap:8px}
-  input{flex:1;min-width:0;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:#0b1220;color:var(--fg);font:inherit;outline:none}
+  input{flex:1;min-width:0;padding:12px 14px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--fg);font:inherit;outline:none}
   input:focus{border-color:var(--pri)}
-  button{cursor:pointer;font:inherit;border:0;border-radius:10px;padding:12px 16px;background:var(--pri);color:#fff;font-weight:600}
-  button.ghost{background:transparent;border:1px solid var(--line);color:var(--dim);font-weight:500}
+  button{cursor:pointer;font:inherit;border:0;border-radius:8px;padding:12px 16px;background:var(--pri);color:#fff;font-weight:600}
+  button.ghost{background:#fff;border:1px solid var(--line);color:var(--dim);font-weight:500}
   .pwbtn{flex:0 0 auto}
   .btn{width:100%;margin-top:16px;font-size:16px;padding:14px}
   button:disabled{opacity:.6;cursor:not-allowed}
   .msg{min-height:20px;margin-top:12px;font-size:13px;color:var(--err)}
-  .msg.ok{color:var(--ok)}
-  .tip{margin-top:20px;font-size:12px;color:var(--dim);text-align:center;line-height:1.8}
-  @media(max-width:480px){.card{padding:20px}.logo .ic{font-size:34px}}
+  @media(max-width:480px){.wrap{max-width:100%}h1{font-size:20px;margin-bottom:20px}}
 </style></head><body>
 <div class="wrap">
-  <div class="logo"><div class="ic">📮</div><h1>Push Relay</h1><p>管理控制台登录</p></div>
-  <div class="card">
-    <label for="key">管理令牌 (ADMIN_TOKEN)</label>
-    <div class="pw">
-      <input id="key" type="password" placeholder="请输入 ADMIN_TOKEN" autocomplete="current-password" onkeydown="if(event.key==='Enter')login()">
-      <button class="ghost pwbtn" type="button" onclick="togglePw()" id="eye">显示</button>
-    </div>
-    <button class="btn" onclick="login()" id="go">登 录</button>
-    <div class="msg" id="msg"></div>
+  <h1>Push Relay 登录</h1>
+  <label for="key">管理令牌</label>
+  <div class="pw">
+    <input id="key" type="password" placeholder="请输入 ADMIN_TOKEN" autocomplete="current-password" onkeydown="if(event.key==='Enter')login()">
+    <button class="ghost pwbtn" type="button" onclick="togglePw()" id="eye">显示</button>
   </div>
-  <div class="tip">令牌由服务端 ADMIN_TOKEN 校验 · 登录后签发 7 天会话<br>推送凭据加密存储，界面默认打码</div>
+  <button class="btn" onclick="login()" id="go">登 录</button>
+  <div class="msg" id="msg"></div>
 </div>
 <script>
 function togglePw(){var e=document.getElementById('key'),b=document.getElementById('eye');if(e.type==='password'){e.type='text';b.textContent='隐藏'}else{e.type='password';b.textContent='显示'}}
@@ -1125,7 +1116,7 @@ async function login(){
   try{
     var r=await fetch('/admin/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:key})});
     var j=await r.json().catch(function(){return{}});
-    if(r.ok&&j.ok){setMsg('登录成功，正在进入…','ok');location.href='/admin'}
+    if(r.ok&&j.ok){setMsg('登录成功，正在进入…');location.href='/admin'}
     else{setMsg('登录失败：'+(j.error||('HTTP '+r.status)));go.disabled=false;go.textContent='登 录'}
   }catch(e){setMsg('网络错误：'+e.message);go.disabled=false;go.textContent='登 录'}
 }
