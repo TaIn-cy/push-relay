@@ -13,7 +13,7 @@ const TMP = path.join(__dirname, '_worker_under_test.mjs');
 
 // 复制一份并额外导出内部函数，便于直接断言
 fs.writeFileSync(TMP, fs.readFileSync(SRC, 'utf8')
-  + '\nexport { md5, parseIncoming, makeSession, verifySession, sealConfig, unsealConfig, isSensitiveField };\n');
+  + '\nexport { md5, parseIncoming, makeSession, verifySession, sealConfig, unsealConfig, isSensitiveField, renderTemplate, applyMessageTemplate, detectGroupByRules, targetGroups, checkSecret, groupFromUrl };\n');
 const mod = await import('file://' + TMP.replace(/\\/g, '/'));
 const worker = mod.default;
 
@@ -668,6 +668,94 @@ section('敏感字段标记与移动端');
   check('控制台有敏感字段打码函数', html.includes('function mask(') && html.includes('type="password"'));
   check('控制台有单列移动端布局', html.includes('@media(max-width:640px)') && html.includes('grid-template-columns:1fr'));
   check('控制台移除手工输入令牌框', !html.includes('placeholder="ADMIN_TOKEN"'));
+}
+
+// ---------------- C1 消息模板 ----------------
+section('C1 全局消息模板');
+{
+  const msg = { title: '构建通知', content: 'v2 已发布', text: '构建通知\nv2 已发布', image: null };
+  const vars = { title: '构建通知', content: 'v2 已发布', text: '构建通知\nv2 已发布', date: '2026-12-12', time: '09:30:00', datetime: '2026-12-12 09:30:00', timestamp: '1765503000', host: 'push.example.com', from: 'push.example.com' };
+  check('占位符全部替换', mod.renderTemplate('{date} {time} {datetime} {title}: {content} ({from})', vars) === '2026-12-12 09:30:00 2026-12-12 09:30:00 构建通知: v2 已发布 (push.example.com)');
+  check('未知占位符原样保留', mod.renderTemplate('{foo} {title}', vars) === '{foo} 构建通知');
+  check('无模板时不改动消息', mod.applyMessageTemplate(msg, {}, ORIGIN) === msg);
+  const tpl = '[{time}] {title}\\n{content}\\n—— {host}';
+  const out = mod.applyMessageTemplate(msg, { msgTemplate: tpl }, ORIGIN);
+  check('模板换行被还原为真实换行', out.content.includes('\n') && out.content.startsWith('[') && out.content.includes('—— push.example.workers.dev'), JSON.stringify(out.content));
+  check('模板重算 text 保留标题', out.text.startsWith('构建通知\n') && out.text.includes('v2 已发布'));
+  check('模板不修改原对象', msg.content === 'v2 已发布');
+}
+
+// ---------------- C2 分组路由 ----------------
+section('C2 目标分组与路由');
+{
+  // 纯函数级
+  check('groups 数组解析', JSON.stringify(mod.targetGroups({ groups: ['告警', '运营'] })) === '["告警","运营"]');
+  check('groups 字符串解析', JSON.stringify(mod.targetGroups({ groups: '告警, 运营，日常' })) === '["告警","运营","日常"]');
+  check('无 groups 返回空数组', mod.targetGroups({}).length === 0);
+  const rules = '告警 => 运维群\n磁盘满 -> 存储群\n无效行';
+  check('关键词路由命中首个规则', mod.detectGroupByRules({ title: '磁盘告警', content: '' }, { routeRules: rules }) === '运维群');
+  check('关键词路由第二条规则', mod.detectGroupByRules({ title: '', content: '磁盘满' }, { routeRules: rules }) === '存储群');
+  check('无命中返回空', mod.detectGroupByRules({ title: '普通', content: 'hello' }, { routeRules: rules }) === '');
+  check('未配置规则返回空', mod.detectGroupByRules({ title: '告警' }, {}) === '');
+
+  // URL 级：路径分组 / query 分组 / 密钥校验兼容
+  const env0 = makeEnv(fakeKV());
+  const urlPath = new URL(`${ORIGIN}/push/${SECRET}/运维群`);
+  check('路径带分组时密钥仍校验通过', mod.checkSecret(env0, new Request(urlPath), urlPath, '/push/') === true);
+  check('路径分组正确解析', mod.groupFromUrl(urlPath, '/push/') === '运维群');
+  const urlQ = new URL(`${ORIGIN}/push/${SECRET}?group=${encodeURIComponent('告警群')}`);
+  check('query 分组解析并解码', mod.groupFromUrl(urlQ, '/push/') === '告警群');
+  check('无分组返回空串', mod.groupFromUrl(new URL(`${ORIGIN}/push/${SECRET}`), '/push/') === '');
+  const urlBad = new URL(`${ORIGIN}/push/WRONG/运维群`);
+  check('错误密钥仍被拒绝', mod.checkSecret(env0, new Request(urlBad), urlBad, '/push/') === false);
+
+  // 端到端：分组只发给匹配目标，未指定分组全量
+  const kv = fakeKV();
+  installFetch(); seen.length = 0;
+  const targets = [
+    { id: 'a', name: '默认目标', type: 'custom', enabled: true, groups: [], config: { url: 'https://custom.example.com/default', body: '' } },
+    { id: 'b', name: '告警目标', type: 'custom', enabled: true, groups: ['告警'], config: { url: 'https://custom.example.com/alert', body: '' } },
+    { id: 'c', name: '运维目标', type: 'custom', enabled: true, groups: ['告警', '运维'], config: { url: 'https://custom.example.com/ops', body: '' } },
+  ];
+  await kv.put('config', JSON.stringify({ targets, settings: {} }));
+  const env = makeEnv(kv);
+
+  const rAll = await worker.fetch(new Request(`${ORIGIN}/push/${SECRET}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: 'T', content: 'C' }) }), env);
+  const jAll = await rAll.json();
+  check('未指定分组时全量扇出（3 个）', jAll.summary.total === 3, JSON.stringify(jAll.summary));
+
+  seen.length = 0;
+  const rG = await worker.fetch(new Request(`${ORIGIN}/push/${SECRET}/告警`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: 'T', content: 'C' }) }), env);
+  const jG = await rG.json();
+  check('指定告警分组只发 2 个匹配目标', jG.summary.total === 2, JSON.stringify(jG.summary));
+  check('响应回传匹配到的分组', jG.group === '告警', String(jG.group));
+  check('默认目标未被告警分组调用', !seen.some((s) => s.url.includes('/default')), JSON.stringify(seen.map((s) => s.url)));
+
+  seen.length = 0;
+  const rK = await worker.fetch(new Request(`${ORIGIN}/push/${SECRET}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: '磁盘告警', content: 'C' }) }), makeEnv(fakeKVWithCfg(targets, { routeRules: '告警 => 运维' })));
+  const jK = await rK.json();
+  check('关键词路由把消息导向运维分组（1 个）', jK.summary.total === 1 && jK.group === '运维', JSON.stringify(jK.summary) + ' group=' + jK.group);
+
+  // 端到端：全局模板真实作用于投递载荷
+  const kv2 = fakeKV();
+  await kv2.put('config', JSON.stringify({ targets: [{ id: 'x', name: 'X', type: 'custom', enabled: true, config: { url: 'https://custom.example.com/tpl', body: '{content}', body_type: 'text' } }], settings: { msgTemplate: '【{date}】{title} - {content}' } }));
+  seen.length = 0;
+  const rT = await worker.fetch(new Request(`${ORIGIN}/push/${SECRET}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: '标题A', content: '正文B' }) }), makeEnv(kv2));
+  check('全局模板已作用于实际投递 body', seen.some((s) => String(s.body).includes('【') && String(s.body).includes('标题A - 正文B')), JSON.stringify(seen.map((s) => s.body)));
+
+  // 设置接口
+  const kv3 = fakeKV();
+  await kv3.put('config', JSON.stringify({ targets: [], settings: {} }));
+  const e3 = makeEnv(kv3);
+  await worker.fetch(new Request(`${ORIGIN}/admin/api/settings?key=${ADMIN}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ msgTemplate: 'X{content}', routeRules: 'a=>b' }) }), e3);
+  const st3 = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state?key=${ADMIN}`), e3)).json();
+  check('设置接口持久化模板与规则', st3.settings.msgTemplate === 'X{content}' && st3.settings.routeRules === 'a=>b');
+}
+
+function fakeKVWithCfg(targets, settings) {
+  const kv = fakeKV();
+  kv.put('config', JSON.stringify({ targets, settings }));
+  return kv;
 }
 
 // ---------------- 汇报 ----------------

@@ -701,7 +701,7 @@ function safeJson(s) {
 const KEY_CONFIG = 'config';
 const KEY_LOGS = 'logs';
 
-const DEFAULT_SETTINGS = { hostImage: true, imageTtl: 3600, maxLogs: 50 };
+const DEFAULT_SETTINGS = { hostImage: true, imageTtl: 3600, maxLogs: 50, msgTemplate: '', routeRules: '' };
 
 async function loadConfig(env) {
   let raw = null;
@@ -821,17 +821,86 @@ async function parseIncoming(request) {
   return { title, content, text, image };
 }
 
+// ============================ 消息模板与分组路由 ============================
+
+// 模板占位符：正文 {content} / 标题 {title} / 合并文本 {text}，
+// 时间按北京时间（Asia/Shanghai）取，来源 {from} 为入站 Host。
+function renderTemplate(str, vars) {
+  return String(str == null ? '' : str).replace(/\{(title|content|text|date|time|datetime|timestamp|host|from)\}/g, (_, k) => {
+    const v = vars[k];
+    return v == null ? '' : String(v);
+  });
+}
+
+function nowVars(msg, origin) {
+  const d = new Date();
+  let date = '', time = '';
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+    }).formatToParts(d);
+    const g = (t) => { const p = parts.find((x) => x.type === t); return p ? p.value : ''; };
+    date = `${g('year')}-${g('month')}-${g('day')}`;
+    time = `${g('hour')}:${g('minute')}:${g('second')}`;
+  } catch {
+    date = d.toISOString().slice(0, 10);
+    time = d.toISOString().slice(11, 19);
+  }
+  let host = '';
+  try { host = new URL(origin).host; } catch { /* ignore */ }
+  return {
+    title: msg.title || '', content: msg.content || '', text: msg.text || '',
+    date, time, datetime: `${date} ${time}`, timestamp: String(Math.floor(d.getTime() / 1000)),
+    host, from: host,
+  };
+}
+
+// 应用全局正文模板。返回新的 msg，不改动入站原对象。
+// 模板里支持字面 \n 表示换行，方便在单行输入里写多行模板。
+function applyMessageTemplate(msg, settings, origin) {
+  const tpl = String((settings && settings.msgTemplate) || '').trim();
+  if (!tpl) return msg;
+  const rendered = renderTemplate(tpl.replace(/\\n/g, '\n'), nowVars(msg, origin));
+  if (!rendered.trim()) return msg;
+  return { ...msg, content: rendered, text: [msg.title, rendered].filter(Boolean).join('\n') };
+}
+
+// 按标题/正文关键词自动选分组（可选增强，默认关闭）。规则每行 "关键词 => 分组名"。
+function detectGroupByRules(msg, settings) {
+  const rules = String((settings && settings.routeRules) || '').trim();
+  if (!rules) return '';
+  const hay = `${msg.title || ''}\n${msg.content || ''}`.toLowerCase();
+  for (const line of rules.split(/\r?\n/)) {
+    const parts = line.split(/=>|->/).map((s) => s.trim());
+    if (parts.length < 2 || !parts[0] || !parts[1]) continue;
+    if (hay.includes(parts[0].toLowerCase())) return parts[1];
+  }
+  return '';
+}
+
+function targetGroups(target) {
+  if (Array.isArray(target.groups)) return target.groups.map(String).filter(Boolean);
+  return String(target.groups || '').split(/[,，\s]+/).filter(Boolean);
+}
+
 // ============================ 扇出 ============================
 
-async function fanOut(env, msg, origin) {
+async function fanOut(env, msg, origin, explicitGroup) {
   const cfg = await loadConfig(env);
-  const targets = cfg.targets.filter((t) => t.enabled !== false);
+  // 未指定分组时全量扇出（保持历史行为）；指定后只发匹配的分组。
+  // 关键词规则是可选增强：URL 里显式指定的分组优先。
+  const group = String(explicitGroup || '').trim() || detectGroupByRules(msg, cfg.settings);
+  let targets = cfg.targets.filter((t) => t.enabled !== false);
+  if (group) targets = targets.filter((t) => targetGroups(t).includes(group));
   const hosted = [];
 
   // 发送端未提供标题时统一兜底。放在扇出入口而不是逐个适配器里，是为了让
   // 「通用转发」的默认载荷也能带上标题（它不做 title 兜底，会原样发出空串）。
   // 刻意不重算 msg.text —— 正文保持发送端原样，不会凭空多出一行标题。
   if (!msg.title) msg.title = DEFAULT_TITLE;
+  // 全局正文模板在兜底标题之后套用，让模板里的 {title} 也能拿到兜底值。
+  msg = applyMessageTemplate(msg, cfg.settings, origin);
 
   const ctx = {
     origin,
@@ -868,6 +937,7 @@ async function fanOut(env, msg, origin) {
     out,
     summary: { total: out.length, ok: okCount, failed: out.length - okCount },
     hosted,
+    group,
   };
 }
 
@@ -876,11 +946,24 @@ async function fanOut(env, msg, origin) {
 function checkSecret(env, request, url, pathPrefix) {
   const secret = env.PUSH_SECRET;
   if (!secret) return true; // 未设置则不校验（不建议）
-  const fromPath = pathPrefix ? url.pathname.slice(pathPrefix.length).replace(/^\/+|\/+$/g, '') : '';
+  // 路径第一段是密钥，后续段是可选分组：/push/<secret>/<group>
+  const fromPath = pathPrefix ? url.pathname.slice(pathPrefix.length).replace(/^\/+/, '').split('/')[0] : '';
   const fromQuery = url.searchParams.get('token') || url.searchParams.get('key') || '';
   const fromHeader = request.headers.get('X-Push-Secret') || '';
   const fromAuth = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
   return [fromPath, fromQuery, fromHeader, fromAuth].some((v) => v && v === secret);
+}
+
+// 从路径第二段或 ?group= 取目标分组；解码并做基本清洗。
+function groupFromUrl(url, pathPrefix) {
+  let g = '';
+  if (pathPrefix) {
+    const segs = url.pathname.slice(pathPrefix.length).replace(/^\/+|\/+$/g, '').split('/');
+    if (segs.length > 1) g = segs.slice(1).join('/');
+  }
+  if (!g) g = url.searchParams.get('group') || url.searchParams.get('to') || '';
+  try { g = decodeURIComponent(String(g)); } catch { /* ignore */ }
+  return String(g).trim().slice(0, 64);
 }
 
 async function checkAdmin(env, request, url) {
@@ -1041,7 +1124,8 @@ export default {
       }
       if (!msg.text && !msg.image) return json({ ok: false, error: 'empty message' }, 400);
 
-      const { out, summary, hosted } = await fanOut(env, msg, origin);
+      const explicitGroup = groupFromUrl(url, prefix);
+      const { out, summary, hosted, group } = await fanOut(env, msg, origin, explicitGroup);
       // 日志属于旁路能力，不能影响投递结果。Cloudflare KV 对同一个 key 有
       // 「每秒最多写 1 次」的限制，告警密集时 logs 这个 key 必然被限流。
       // 此时消息其实已经发出去了，若让异常冒出去会返回 500，发送端会误判
@@ -1053,13 +1137,14 @@ export default {
           content: clip(msg.content, 200),
           hasImage: !!msg.image,
           imageBytes: msg.image ? msg.image.bytes.length : 0,
+          group: group || '',
           summary,
           results: out,
         });
       } catch (e) {
         console.warn('appendLog failed (不影响投递):', String(e && e.message || e));
       }
-      return json({ ok: summary.failed === 0, summary, results: out, hosted: hosted.length });
+      return json({ ok: summary.failed === 0, summary, results: out, hosted: hosted.length, group: group || '' });
     }
 
     // 根路径：已登录进控制台，否则去登录页
@@ -1204,6 +1289,21 @@ const ADMIN_HTML = `<!DOCTYPE html>
   </div>
 
   <div class="card">
+    <h2>消息模板与路由</h2>
+    <div class="grid">
+      <label>正文模板</label>
+      <div><textarea id="set_tpl" placeholder="留空 = 保持发送端原文。例：{time} {title}\n{content}\n—— 来自 {from}"></textarea>
+        <div class="hint">占位符：{title} {content} {text} {date} {time} {datetime} {timestamp} {from}。\n 表示换行。对所有目标生效。</div>
+      </div>
+      <label>关键词路由</label>
+      <div><textarea id="set_rules" placeholder="每行一条：关键词 => 分组名&#10;例如：告警 => 运营群"></textarea>
+        <div class="hint">入站标题/正文命中关键词时，只推给该分组的目标；留空则全量推送。URL 里显式指定的分组优先。</div>
+      </div>
+    </div>
+    <div class="row" style="margin-top:12px"><button onclick="saveSettings()">保存设置</button></div>
+  </div>
+
+  <div class="card">
     <h2>最近推送记录</h2>
     <div class="row" style="margin-bottom:10px">
       <button class="ghost" onclick="loadLogs()">刷新</button>
@@ -1220,6 +1320,7 @@ const ADMIN_HTML = `<!DOCTYPE html>
       <label>名称</label><input id="f_name" placeholder="例如：我的企微群">
       <label>类型</label><select id="f_type" onchange="renderFields()"></select>
       <label>启用</label><select id="f_enabled"><option value="1">启用</option><option value="0">停用</option></select>
+      <label>分组</label><input id="f_groups" placeholder="例如：告警,日常（逗号分隔；留空=默认分组）">
     </div>
     <div id="f_fields" style="margin-top:12px"></div>
   </div>
@@ -1244,6 +1345,8 @@ async function boot(){
     if(!r.ok) throw new Error('HTTP '+r.status);
     STATE=await r.json();
     document.getElementById('pushurl').textContent=location.origin+STATE.pushPath;
+    document.getElementById('set_tpl').value=STATE.settings.msgTemplate||'';
+    document.getElementById('set_rules').value=STATE.settings.routeRules||'';
     var sel=document.getElementById('f_type');
     sel.innerHTML=Object.keys(STATE.types).map(function(k){return '<option value="'+k+'">'+h(STATE.types[k].label)+'</option>'}).join('');
     renderTargets(); renderLogs(STATE.logs);
@@ -1268,6 +1371,7 @@ function renderTargets(){
     return '<div class="t"><div style="flex:1;min-width:0"><b>'+h(t.name||lab)+'</b>'
       +'<span class="pill">'+h(lab)+'</span>'
       +'<span class="pill '+(t.enabled===false?'err':'ok')+'">'+(t.enabled===false?'停用':'启用')+'</span>'
+      +((t.groups&&t.groups.length)?'<span class="pill">分组: '+h(Array.isArray(t.groups)?t.groups.join(','):t.groups)+'</span>':'')
       +'<div class="meta">'+keys+'</div>'
       +'<div class="meta" id="tr_'+h(t.id)+'"></div></div>'
       +'<div class="row">'
@@ -1303,6 +1407,7 @@ function toggleField(k){var e=document.getElementById('c_'+k),b=e.nextElementSib
 function openAdd(){
   EDIT=null; document.getElementById('dlgTitle').textContent='添加目标';
   document.getElementById('f_name').value=''; document.getElementById('f_enabled').value='1';
+  document.getElementById('f_groups').value='';
   renderFields(null); dlg.showModal();
 }
 function openEdit(id){
@@ -1311,6 +1416,7 @@ function openEdit(id){
   document.getElementById('f_name').value=t.name||'';
   document.getElementById('f_type').value=t.type;
   document.getElementById('f_enabled').value=t.enabled===false?'0':'1';
+  document.getElementById('f_groups').value=Array.isArray(t.groups)?t.groups.join(','):(t.groups||'');
   renderFields(t.config||{}); dlg.showModal();
 }
 function collect(){
@@ -1318,8 +1424,16 @@ function collect(){
   STATE.types[type].fields.forEach(function(f){
     var el=document.getElementById('c_'+f.key); if(el) cfg[f.key]=el.value.trim();
   });
+  var g=document.getElementById('f_groups').value.split(/[,，]/).map(function(s){return s.trim()}).filter(Boolean);
   return {name:document.getElementById('f_name').value.trim(),type:type,
-          enabled:document.getElementById('f_enabled').value==='1',config:cfg};
+          enabled:document.getElementById('f_enabled').value==='1',groups:g,config:cfg};
+}
+async function saveSettings(){
+  var body={msgTemplate:document.getElementById('set_tpl').value,routeRules:document.getElementById('set_rules').value};
+  var r=await fetch(api('settings'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(r.status===401){location.href='/login';return}
+  if(r.ok){STATE.settings=Object.assign(STATE.settings,body);setMsg('设置已保存','ok')}
+  else setMsg('保存失败 HTTP '+r.status,'err');
 }
 async function saveTarget(){
   var t=collect(); if(!t.name) t.name=STATE.types[t.type].label;
