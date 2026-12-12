@@ -603,12 +603,16 @@ const DEFAULT_SETTINGS = { hostImage: true, imageTtl: 3600, maxLogs: 50 };
 async function loadConfig(env) {
   let cfg = null;
   if (env.KV) {
-    cfg = await env.KV.get(KEY_CONFIG, 'json');
+    // 配置是唯一的启动依赖：读取异常或内容不是对象时必须降级为默认值，
+    // 否则每次请求都在这里抛错，连管理界面都会 401/500，无法自救。
+    try { cfg = await env.KV.get(KEY_CONFIG, 'json'); } catch { cfg = null; }
   }
   if (!cfg && env.TARGETS) {
     try { cfg = { targets: JSON.parse(env.TARGETS), settings: {} }; } catch { /* ignore */ }
   }
-  cfg = cfg || { targets: [], settings: {} };
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+    cfg = { targets: [], settings: {} };
+  }
   cfg.targets = Array.isArray(cfg.targets) ? cfg.targets : [];
   cfg.settings = { ...DEFAULT_SETTINGS, ...(cfg.settings || {}) };
   return cfg;
@@ -888,15 +892,23 @@ export default {
       if (!msg.text && !msg.image) return json({ ok: false, error: 'empty message' }, 400);
 
       const { out, summary, hosted } = await fanOut(env, msg, origin);
-      await appendLog(env, {
-        at: new Date().toISOString(),
-        title: clip(msg.title, 80),
-        content: clip(msg.content, 200),
-        hasImage: !!msg.image,
-        imageBytes: msg.image ? msg.image.bytes.length : 0,
-        summary,
-        results: out,
-      });
+      // 日志属于旁路能力，不能影响投递结果。Cloudflare KV 对同一个 key 有
+      // 「每秒最多写 1 次」的限制，告警密集时 logs 这个 key 必然被限流。
+      // 此时消息其实已经发出去了，若让异常冒出去会返回 500，发送端会误判
+      // 失败并重试，造成重复推送 —— 所以这里吞掉异常，只打警告。
+      try {
+        await appendLog(env, {
+          at: new Date().toISOString(),
+          title: clip(msg.title, 80),
+          content: clip(msg.content, 200),
+          hasImage: !!msg.image,
+          imageBytes: msg.image ? msg.image.bytes.length : 0,
+          summary,
+          results: out,
+        });
+      } catch (e) {
+        console.warn('appendLog failed (不影响投递):', String(e && e.message || e));
+      }
       return json({ ok: summary.failed === 0, summary, results: out, hosted: hosted.length });
     }
 
