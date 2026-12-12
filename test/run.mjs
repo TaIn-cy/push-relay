@@ -12,7 +12,8 @@ const SRC = path.join(__dirname, '..', 'src', 'index.js');
 const TMP = path.join(__dirname, '_worker_under_test.mjs');
 
 // 复制一份并额外导出内部函数，便于直接断言
-fs.writeFileSync(TMP, fs.readFileSync(SRC, 'utf8') + '\nexport { md5, parseIncoming };\n');
+fs.writeFileSync(TMP, fs.readFileSync(SRC, 'utf8')
+  + '\nexport { md5, parseIncoming, makeSession, verifySession, sealConfig, unsealConfig, isSensitiveField };\n');
 const mod = await import('file://' + TMP.replace(/\\/g, '/'));
 const worker = mod.default;
 
@@ -431,7 +432,7 @@ section('边界与容错');
   check('GET 查询参数也能推送（方便浏览器测）', get.status === 200, String(get.status));
 
   const r404 = await worker.fetch(new Request(`${ORIGIN}/nope`), env);
-  check('未知路径回落到控制台页面', r404.status === 200 && (r404.headers.get('Content-Type') || '').includes('text/html'));
+  check('未知路径回落到登录页', r404.status === 302 && (r404.headers.get('Location') || '').endsWith('/login'));
 }
 
 // ---------------- 7. 标题兜底（发送端不给 title 的通用场景） ----------------
@@ -564,6 +565,109 @@ section('QQ 官方机器人（qq_official）');
   const c2 = JSON.parse(String(dm2.body)).content;
   check('超长正文截断为 2000 字并以省略号结尾', c2.length === 2000 && c2.endsWith('…'), `len=${c2.length}`);
   check('截断后仍投递成功', r.j.summary.ok === 1, JSON.stringify(r.j.results));
+}
+
+// ---------------- 8. 独立登录页与会话 ----------------
+section('独立登录页与会话');
+{
+  const kv = fakeKV();
+  await kv.put('config', JSON.stringify({ targets: [], settings: {} }));
+  const env = makeEnv(kv);
+
+  const okLogin = await worker.fetch(new Request(`${ORIGIN}/admin/api/login`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key: ADMIN }),
+  }), env);
+  check('正确令牌登录成功', okLogin.status === 200, String(okLogin.status));
+  const cookie = okLogin.headers.get('Set-Cookie') || '';
+  check('下发 HttpOnly + SameSite 会话 Cookie',
+    cookie.includes('pr_session=') && cookie.includes('HttpOnly') && cookie.includes('SameSite=Lax'), cookie);
+
+  const badLogin = await worker.fetch(new Request(`${ORIGIN}/admin/api/login`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key: 'wrong' }),
+  }), env);
+  check('错误令牌登录被拒', badLogin.status === 401, String(badLogin.status));
+
+  const sess = await mod.makeSession(env);
+  const withCookie = (path) => new Request(`${ORIGIN}${path}`, { headers: { Cookie: 'pr_session=' + sess } });
+  check('会话可访问管理 API', (await worker.fetch(withCookie('/admin/api/state'), env)).status === 200);
+  check('会话可访问控制台页面', (await worker.fetch(withCookie('/admin'), env)).status === 200);
+
+  const noSess = await worker.fetch(new Request(`${ORIGIN}/admin`), env);
+  check('未登录访问控制台跳转登录页',
+    noSess.status === 302 && (noSess.headers.get('Location') || '').endsWith('/login'), String(noSess.status));
+
+  const loginPage = await worker.fetch(new Request(`${ORIGIN}/login`), env);
+  const loginHtml = await loginPage.text();
+  check('登录页独立可访问', loginPage.status === 200 && (loginPage.headers.get('Content-Type') || '').includes('text/html'));
+  check('登录页有密码框与移动端适配',
+    loginHtml.includes('type="password"') && loginHtml.includes('@media') && loginHtml.includes('viewport'));
+
+  const forged = await mod.verifySession(env, new Request(ORIGIN, { headers: { Cookie: 'pr_session=' + sess.slice(0, -1) + 'X' } }));
+  check('伪造签名的会话被拒', forged === false);
+  const expired = await mod.makeSession(env, -1000);
+  check('过期会话被拒',
+    (await mod.verifySession(env, new Request(ORIGIN, { headers: { Cookie: 'pr_session=' + expired } }))) === false);
+
+  const logout = await worker.fetch(new Request(`${ORIGIN}/admin/api/logout`, { method: 'POST' }), env);
+  check('登出清除 Cookie', (logout.headers.get('Set-Cookie') || '').includes('Max-Age=0'));
+}
+
+// ---------------- 9. 配置存储加密 ----------------
+section('配置存储加密');
+{
+  const kv = fakeKV();
+  const env = makeEnv(kv);
+  const SENS = 'SUPER_SECRET_TOKEN_123456';
+  const cfg = { targets: [{ id: 'x', name: 'X', type: 'telegram', enabled: true,
+    config: { token: SENS, chat_id: '-100' } }], settings: {} };
+
+  const sealed = await mod.sealConfig(cfg, env);
+  check('密文带加密标记', sealed.__pr_enc === 1 && !!sealed.iv && !!sealed.data);
+  check('密文中不含明文凭据', !JSON.stringify(sealed).includes(SENS));
+  const opened = await mod.unsealConfig(sealed, env);
+  check('解密可还原配置', opened.targets[0].config.token === SENS);
+  const legacy = await mod.unsealConfig(cfg, env);
+  check('历史明文配置仍可读', legacy.targets[0].config.token === SENS);
+  const degraded = await mod.unsealConfig(sealed, { ADMIN_TOKEN: 'another_key' });
+  check('密钥不符时降级为空配置而不锁死', degraded.targets.length === 0);
+
+  // 端到端：保存 -> KV 落库为密文 -> 读取还原
+  const kv2 = fakeKV();
+  const env2 = makeEnv(kv2);
+  await worker.fetch(new Request(`${ORIGIN}/admin/api/targets?key=${ADMIN}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ targets: cfg.targets }),
+  }), env2);
+  const stored = await kv2.get('config', 'json');
+  check('保存后 KV 中为密文', stored.__pr_enc === 1 && !JSON.stringify(stored).includes(SENS));
+  const st = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state?key=${ADMIN}`), env2)).json();
+  check('读取时还原明文供编辑', st.targets[0].config.token === SENS);
+
+  installFetch(); seen.length = 0;
+  const pushed = await worker.fetch(new Request(`${ORIGIN}/push/${SECRET}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: TITLE, content: CONTENT }),
+  }), env2);
+  check('加密配置不影响实际推送', pushed.status === 200 && seen.some((s) => s.url.includes('api.telegram.org')));
+}
+
+// ---------------- 10. 敏感字段标记 ----------------
+section('敏感字段标记与移动端');
+{
+  const kv = fakeKV();
+  await kv.put('config', JSON.stringify({ targets: [], settings: {} }));
+  const env = makeEnv(kv);
+  const st = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state?key=${ADMIN}`), env)).json();
+  check('webhook 标记为敏感', st.types.wecom_bot.fields[0].sensitive === true);
+  check('corpsecret 标记为敏感', st.types.wecom_app.fields.some((f) => f.key === 'corpsecret' && f.sensitive));
+  check('非凭据字段不标记', st.types.telegram.fields.find((f) => f.key === 'chat_id').sensitive === false);
+
+  const html = await (await worker.fetch(new Request(`${ORIGIN}/admin?key=${ADMIN}`), env)).text();
+  check('控制台有敏感字段打码函数', html.includes('function mask(') && html.includes('type="password"'));
+  check('控制台有单列移动端布局', html.includes('@media(max-width:640px)') && html.includes('grid-template-columns:1fr'));
+  check('控制台移除手工输入令牌框', !html.includes('placeholder="ADMIN_TOKEN"'));
 }
 
 // ---------------- 汇报 ----------------

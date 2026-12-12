@@ -14,9 +14,15 @@
  *
  * 路由：
  *   POST /push/<PUSH_SECRET>       推送入口（填到发送端）
- *   GET  /admin?key=<ADMIN_TOKEN>  管理界面
+ *   GET  /login                    独立登录页（输入 ADMIN_TOKEN）
+ *   POST /admin/api/login          登录，换取签名会话 Cookie（7 天）
+ *   POST /admin/api/logout         登出
+ *   GET  /admin                    控制台（需会话）
  *   GET  /health                   健康检查
  *   GET  /i/<id>                   临时图片托管（供 Bark/钉钉 等需要图片 URL 的平台）
+ *
+ * 安全：KV 中的推送配置用 AES-GCM 加密落库；兼容历史明文；管理界面敏感字段默认打码。
+ * 兼容：管理 API 仍接受 ?key= 与 X-Admin-Key（供脚本/测试使用）。
  */
 
 // ============================ 基础工具 ============================
@@ -59,6 +65,103 @@ async function hmacSha256B64(keyStr, dataStr) {
   );
   const sig = await crypto.subtle.sign('HMAC', key, enc.encode(dataStr));
   return b64FromArrayBuffer(sig);
+}
+
+// ---------------- base64url / 常量时间比较 ----------------
+function b64urlEncode(bytes) {
+  return b64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function b64urlDecode(s) {
+  let x = String(s).replace(/-/g, '+').replace(/_/g, '/');
+  while (x.length % 4) x += '=';
+  const bin = atob(x);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function b64ToUrl(std) {
+  return String(std).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function constantEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return d === 0;
+}
+
+// ---------------- 会话令牌（无状态，签名覆盖 payload） ----------------
+const SESSION_COOKIE = 'pr_session';
+const SESSION_TTL = 7 * 24 * 60 * 60 * 1000; // 7 天
+
+async function makeSession(env, ttlMs = SESSION_TTL) {
+  const payload = b64urlEncode(
+    new TextEncoder().encode(JSON.stringify({ v: 1, exp: Date.now() + ttlMs }))
+  );
+  const sig = b64ToUrl(await hmacSha256B64(env.ADMIN_TOKEN, payload));
+  return payload + '.' + sig;
+}
+
+async function verifySession(env, request) {
+  if (!env.ADMIN_TOKEN) return false;
+  const cookie = request.headers.get('Cookie') || '';
+  const m = new RegExp('(?:^|;\\s*)' + SESSION_COOKIE + '=([^;]+)').exec(cookie);
+  if (!m) return false;
+  const token = m[1];
+  const dot = token.indexOf('.');
+  if (dot < 1) return false;
+  const payload = token.slice(0, dot);
+  const sig = token.slice(dot + 1);
+  const expect = b64ToUrl(await hmacSha256B64(env.ADMIN_TOKEN, payload));
+  if (!constantEqual(sig, expect)) return false;
+  try {
+    const obj = JSON.parse(new TextDecoder().decode(b64urlDecode(payload)));
+    return !!(obj && obj.v === 1 && typeof obj.exp === 'number' && obj.exp > Date.now());
+  } catch {
+    return false;
+  }
+}
+
+function sessionCookieHeader(token, maxAgeSec, secure) {
+  return [
+    SESSION_COOKIE + '=' + token,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    secure ? 'Secure' : '',
+    'Max-Age=' + maxAgeSec,
+  ].filter(Boolean).join('; ');
+}
+
+// ---------------- 配置存储加密（AES-GCM，整包封装） ----------------
+const ENC_MAGIC = '__pr_enc';
+
+async function configKey(env) {
+  const seed = env.ENC_KEY || env.ADMIN_TOKEN || 'push-relay-default';
+  const raw = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(seed));
+  return crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+
+async function sealConfig(cfg, env) {
+  const key = await configKey(env);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const pt = new TextEncoder().encode(JSON.stringify(cfg));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, pt);
+  return { [ENC_MAGIC]: 1, iv: b64(iv), data: b64FromArrayBuffer(ct) };
+}
+
+async function unsealConfig(raw, env) {
+  // 明文直读：兼容历史数据与 TARGETS 环境变量
+  if (!raw || typeof raw !== 'object' || raw[ENC_MAGIC] !== 1) return raw;
+  try {
+    const key = await configKey(env);
+    const iv = Uint8Array.from(atob(raw.iv), (c) => c.charCodeAt(0));
+    const ct = Uint8Array.from(atob(raw.data), (c) => c.charCodeAt(0));
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+    return JSON.parse(new TextDecoder().decode(pt));
+  } catch {
+    // 密钥变更或数据损坏时降级为空配置，避免整个管理界面被锁死
+    return { targets: [], settings: {} };
+  }
 }
 
 /** 纯 JS MD5（企业微信 image 消息必须带 md5，WebCrypto 不支持 MD5） */
@@ -601,15 +704,17 @@ const KEY_LOGS = 'logs';
 const DEFAULT_SETTINGS = { hostImage: true, imageTtl: 3600, maxLogs: 50 };
 
 async function loadConfig(env) {
-  let cfg = null;
+  let raw = null;
   if (env.KV) {
     // 配置是唯一的启动依赖：读取异常或内容不是对象时必须降级为默认值，
     // 否则每次请求都在这里抛错，连管理界面都会 401/500，无法自救。
-    try { cfg = await env.KV.get(KEY_CONFIG, 'json'); } catch { cfg = null; }
+    try { raw = await env.KV.get(KEY_CONFIG, 'json'); } catch { raw = null; }
   }
-  if (!cfg && env.TARGETS) {
-    try { cfg = { targets: JSON.parse(env.TARGETS), settings: {} }; } catch { /* ignore */ }
+  if (!raw && env.TARGETS) {
+    try { raw = { targets: JSON.parse(env.TARGETS), settings: {} }; } catch { /* ignore */ }
   }
+  // 存储层解密：兼容历史明文数据；解密失败降级为空配置。
+  let cfg = await unsealConfig(raw, env);
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
     cfg = { targets: [], settings: {} };
   }
@@ -620,7 +725,9 @@ async function loadConfig(env) {
 
 async function saveConfig(env, cfg) {
   if (!env.KV) throw new Error('未绑定 KV 命名空间，无法保存配置（请改用 TARGETS 环境变量）');
-  await env.KV.put(KEY_CONFIG, JSON.stringify(cfg));
+  // 落库前整包加密：推送目标里的 key/token/webhook/secret 不再以明文出现在 KV。
+  const sealed = await sealConfig(cfg, env);
+  await env.KV.put(KEY_CONFIG, JSON.stringify(sealed));
 }
 
 async function appendLog(env, record) {
@@ -776,11 +883,13 @@ function checkSecret(env, request, url, pathPrefix) {
   return [fromPath, fromQuery, fromHeader, fromAuth].some((v) => v && v === secret);
 }
 
-function checkAdmin(env, request, url) {
+async function checkAdmin(env, request, url) {
   const t = env.ADMIN_TOKEN;
   if (!t) return false;
   const k = url.searchParams.get('key') || request.headers.get('X-Admin-Key') || '';
-  return k === t;
+  if (k && constantEqual(k, t)) return true;
+  // 独立登录页签发的会话 Cookie（见 /admin/api/login）
+  return verifySession(env, request);
 }
 
 function routePushPath(pathname) {
@@ -790,12 +899,49 @@ function routePushPath(pathname) {
   return null;
 }
 
+// 字段名命中这些关键词即视为凭据：列表打码、编辑用密码框。
+// 覆盖 token / secret / key / webhook / 自建地址 / 自定义 headers+body（可能含授权头）。
+function isSensitiveField(key) {
+  return /(token|secret|pass|key|webhook|auth|corpid|appid|openid|uid|sendkey|pushkey|headers|body|url)/i.test(String(key));
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const origin = `${url.protocol}//${url.host}`;
 
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+
+    const jsonWithHeaders = (data, status, headers) =>
+      new Response(JSON.stringify(data, null, 2), {
+        status,
+        headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS, ...headers },
+      });
+
+    // 独立登录页：输入 ADMIN_TOKEN，换取签名会话 Cookie
+    if (url.pathname === '/admin/api/login' && request.method === 'POST') {
+      const body = await request.json().catch(() => ({}));
+      const k = String(body.key || body.token || '');
+      if (!env.ADMIN_TOKEN || !k || !constantEqual(k, env.ADMIN_TOKEN)) {
+        return json({ error: 'unauthorized' }, 401);
+      }
+      const token = await makeSession(env);
+      return jsonWithHeaders({ ok: true }, 200, {
+        'Set-Cookie': sessionCookieHeader(token, Math.floor(SESSION_TTL / 1000), url.protocol === 'https:'),
+      });
+    }
+
+    // 登出：清除会话 Cookie
+    if (url.pathname === '/admin/api/logout' && request.method === 'POST') {
+      return jsonWithHeaders({ ok: true }, 200, {
+        'Set-Cookie': sessionCookieHeader('', 0, url.protocol === 'https:'),
+      });
+    }
+
+    // 登录页面（独立页面，与控制台分离）
+    if (url.pathname === '/login' || url.pathname === '/login/') {
+      return new Response(LOGIN_HTML, { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
+    }
 
     // 健康检查
     if (url.pathname === '/health') {
@@ -822,13 +968,14 @@ export default {
 
     // 管理 API
     if (url.pathname.startsWith('/admin/api/')) {
-      if (!checkAdmin(env, request, url)) return json({ error: 'unauthorized' }, 401);
+      if (!(await checkAdmin(env, request, url))) return json({ error: 'unauthorized' }, 401);
       const cfg = await loadConfig(env);
 
       if (url.pathname === '/admin/api/state') {
         const logs = env.KV ? ((await env.KV.get(KEY_LOGS, 'json')) || []) : [];
         const types = Object.fromEntries(
-          Object.entries(ADAPTERS).map(([k, v]) => [k, { label: v.label, fields: v.fields, image: v.image }])
+          Object.entries(ADAPTERS).map(([k, v]) => [k, { label: v.label, image: v.image,
+            fields: v.fields.map((f) => ({ ...f, sensitive: isSensitiveField(f.key) })) }])
         );
         return json({ targets: cfg.targets, settings: cfg.settings, types, logs, pushPath: `/push/${env.PUSH_SECRET || '<未设置密钥>'}` });
       }
@@ -872,9 +1019,12 @@ export default {
       return json({ error: 'not found' }, 404);
     }
 
-    // 管理界面
+    // 管理界面（需会话；未登录跳转独立登录页）
     if (url.pathname === '/admin' || url.pathname === '/admin/') {
-      return new Response(ADMIN_HTML, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+      if (!(await checkAdmin(env, request, url))) {
+        return Response.redirect(new URL('/login', origin).toString(), 302);
+      }
+      return new Response(ADMIN_HTML, { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
     }
 
     // 推送入口：/push/<secret>
@@ -912,26 +1062,91 @@ export default {
       return json({ ok: summary.failed === 0, summary, results: out, hosted: hosted.length });
     }
 
-    // 根路径给个说明
-    return new Response(ADMIN_HTML, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+    // 根路径：已登录进控制台，否则去登录页
+    if (await checkAdmin(env, request, url)) {
+      return Response.redirect(new URL('/admin', origin).toString(), 302);
+    }
+    return Response.redirect(new URL('/login', origin).toString(), 302);
   },
 };
 
 // ============================ 管理界面 ============================
 
+/** 独立登录页：输入 ADMIN_TOKEN，换取签名会话 Cookie */
+const LOGIN_HTML = `<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0f172a">
+<title>Push Relay · 登录</title>
+<style>
+  :root{--bg:#0f172a;--card:#1e293b;--line:#334155;--fg:#e2e8f0;--dim:#94a3b8;--pri:#3b82f6;--ok:#22c55e;--err:#f87171}
+  *{box-sizing:border-box}
+  html,body{min-height:100%}
+  body{margin:0;background:linear-gradient(160deg,#0f172a,#1e293b);color:var(--fg);font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;display:flex;align-items:center;justify-content:center;padding:24px 18px;padding-bottom:calc(24px + env(safe-area-inset-bottom))}
+  .wrap{width:100%;max-width:420px}
+  .logo{text-align:center;margin-bottom:26px}
+  .logo .ic{font-size:40px;line-height:1}
+  .logo h1{font-size:20px;margin:12px 0 4px;font-weight:700;letter-spacing:.02em}
+  .logo p{color:var(--dim);font-size:13px;margin:0}
+  .card{background:rgba(30,41,59,.9);border:1px solid var(--line);border-radius:16px;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,.3)}
+  label{display:block;font-size:13px;color:var(--dim);margin-bottom:8px}
+  .pw{display:flex;gap:8px}
+  input{flex:1;min-width:0;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:#0b1220;color:var(--fg);font:inherit;outline:none}
+  input:focus{border-color:var(--pri)}
+  button{cursor:pointer;font:inherit;border:0;border-radius:10px;padding:12px 16px;background:var(--pri);color:#fff;font-weight:600}
+  button.ghost{background:transparent;border:1px solid var(--line);color:var(--dim);font-weight:500}
+  .pwbtn{flex:0 0 auto}
+  .btn{width:100%;margin-top:16px;font-size:16px;padding:14px}
+  button:disabled{opacity:.6;cursor:not-allowed}
+  .msg{min-height:20px;margin-top:12px;font-size:13px;color:var(--err)}
+  .msg.ok{color:var(--ok)}
+  .tip{margin-top:20px;font-size:12px;color:var(--dim);text-align:center;line-height:1.8}
+  @media(max-width:480px){.card{padding:20px}.logo .ic{font-size:34px}}
+</style></head><body>
+<div class="wrap">
+  <div class="logo"><div class="ic">📮</div><h1>Push Relay</h1><p>管理控制台登录</p></div>
+  <div class="card">
+    <label for="key">管理令牌 (ADMIN_TOKEN)</label>
+    <div class="pw">
+      <input id="key" type="password" placeholder="请输入 ADMIN_TOKEN" autocomplete="current-password" onkeydown="if(event.key==='Enter')login()">
+      <button class="ghost pwbtn" type="button" onclick="togglePw()" id="eye">显示</button>
+    </div>
+    <button class="btn" onclick="login()" id="go">登 录</button>
+    <div class="msg" id="msg"></div>
+  </div>
+  <div class="tip">令牌由服务端 ADMIN_TOKEN 校验 · 登录后签发 7 天会话<br>推送凭据加密存储，界面默认打码</div>
+</div>
+<script>
+function togglePw(){var e=document.getElementById('key'),b=document.getElementById('eye');if(e.type==='password'){e.type='text';b.textContent='隐藏'}else{e.type='password';b.textContent='显示'}}
+function setMsg(s,cls){var e=document.getElementById('msg');e.textContent=s||'';e.className='msg '+(cls||'')}
+async function login(){
+  var key=document.getElementById('key').value.trim();
+  if(!key){setMsg('请输入管理令牌');return}
+  var go=document.getElementById('go');go.disabled=true;go.textContent='登录中…';setMsg('');
+  try{
+    var r=await fetch('/admin/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:key})});
+    var j=await r.json().catch(function(){return{}});
+    if(r.ok&&j.ok){setMsg('登录成功，正在进入…','ok');location.href='/admin'}
+    else{setMsg('登录失败：'+(j.error||('HTTP '+r.status)));go.disabled=false;go.textContent='登 录'}
+  }catch(e){setMsg('网络错误：'+e.message);go.disabled=false;go.textContent='登 录'}
+}
+</script>
+</body></html>`;
+
+/** 控制台：会话鉴权由 Cookie 承担，敏感字段打码显示，编辑时用密码框 */
 const ADMIN_HTML = `<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#2563eb">
 <title>Push Relay · 控制台</title>
 <style>
-  :root{--bg:#f6f7f9;--card:#fff;--line:#e3e6ea;--fg:#1f2328;--dim:#6b7280;--pri:#2563eb;--ok:#16a34a;--err:#dc2626;}
+  :root{--bg:#f6f7f9;--card:#fff;--line:#e3e6ea;--fg:#1f2328;--dim:#6b7280;--pri:#2563eb;--ok:#16a34a;--err:#dc2626}
   *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
-  header{background:var(--card);border-bottom:1px solid var(--line);padding:14px 20px;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
-  header h1{font-size:16px;margin:0;font-weight:600}
+  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;padding-bottom:env(safe-area-inset-bottom)}
+  header{background:var(--card);border-bottom:1px solid var(--line);padding:12px 20px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;position:sticky;top:0;z-index:5}
+  header h1{font-size:16px;margin:0;font-weight:600;flex:1;min-width:120px}
   main{max-width:1080px;margin:0 auto;padding:20px}
   .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
   .card h2{font-size:14px;margin:0 0 12px;font-weight:600;color:var(--dim);text-transform:uppercase;letter-spacing:.04em}
-  input,select,textarea,button{font:inherit;padding:7px 10px;border:1px solid var(--line);border-radius:7px;background:#fff;color:var(--fg)}
+  input,select,textarea,button{font:inherit;padding:9px 11px;border:1px solid var(--line);border-radius:7px;background:#fff;color:var(--fg)}
   input,select,textarea{width:100%}
   textarea{min-height:60px;font-family:ui-monospace,Consolas,monospace;font-size:12px}
   button{cursor:pointer;background:var(--pri);color:#fff;border-color:var(--pri);white-space:nowrap}
@@ -941,13 +1156,16 @@ const ADMIN_HTML = `<!DOCTYPE html>
   .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
   .grid{display:grid;grid-template-columns:150px 1fr;gap:8px 12px;align-items:center}
   .grid label{color:var(--dim);font-size:13px}
+  .pw{display:flex;gap:6px;align-items:center}
+  .pw input{flex:1;min-width:0}
+  .pw button{flex:0 0 auto;padding:9px 12px;font-size:12px}
   .t{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;padding:12px 0;border-bottom:1px solid var(--line)}
   .t:last-child{border-bottom:0}
   .t .meta{font-size:12px;color:var(--dim);word-break:break-all}
   .pill{display:inline-block;font-size:11px;padding:1px 7px;border-radius:999px;border:1px solid var(--line);color:var(--dim);margin-left:6px}
   .ok{color:var(--ok)}.err{color:var(--err)}
   .hint{font-size:12px;color:var(--dim);margin-top:6px}
-  code{background:#f0f2f5;padding:1px 5px;border-radius:4px;font-size:12px}
+  code{background:#f0f2f5;padding:1px 5px;border-radius:4px;font-size:12px;word-break:break-all}
   dialog{border:1px solid var(--line);border-radius:12px;padding:0;max-width:620px;width:92%}
   dialog::backdrop{background:rgba(0,0,0,.35)}
   .dlg-h{padding:14px 18px;border-bottom:1px solid var(--line);font-weight:600}
@@ -956,12 +1174,27 @@ const ADMIN_HTML = `<!DOCTYPE html>
   pre{background:#0f172a;color:#e2e8f0;padding:10px;border-radius:8px;overflow:auto;font-size:12px;max-height:260px}
   .log{border-bottom:1px solid var(--line);padding:10px 0;font-size:13px}
   .log:last-child{border-bottom:0}
+  .eye-off{filter:grayscale(1);opacity:.7}
+  @media(max-width:640px){
+    header{padding:10px 14px}
+    header h1{font-size:15px}
+    main{padding:14px}
+    .card{padding:14px}
+    .grid{grid-template-columns:1fr;gap:2px}
+    .grid label{margin-top:8px}
+    .t{flex-direction:column;gap:10px}
+    .t>.row{width:100%}
+    .t>.row button{flex:1}
+    dialog{width:100%;max-width:100%;height:100%;max-height:100%;margin:0;border-radius:0}
+    .dlg-b{max-height:none;flex:1}
+    .dlg-f button{flex:1}
+    .btn-block{width:100%}
+  }
 </style></head><body>
 <header>
   <h1>Push Relay · 控制台</h1>
-  <input id="key" placeholder="ADMIN_TOKEN" style="width:220px">
-  <button onclick="boot()">载入</button>
-  <span id="status" class="hint"></span>
+  <span id="status" class="hint" style="margin:0"></span>
+  <button class="ghost" onclick="logout()">退出登录</button>
 </header>
 <main>
   <div class="card">
@@ -1007,25 +1240,25 @@ const ADMIN_HTML = `<!DOCTYPE html>
 </dialog>
 
 <script>
-var KEY='', STATE=null, EDIT=null;
+var STATE=null, EDIT=null, REVEAL={};
 function h(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
-function auth(q){KEY=document.getElementById('key').value.trim();localStorage.setItem('push_relay_key',KEY);
-  return '/admin/api/'+q+(q.indexOf('?')>=0?'&':'?')+'key='+encodeURIComponent(KEY)}
+function api(q){return '/admin/api/'+q}
 function setMsg(s,cls){var e=document.getElementById('status');e.textContent=s||'';e.className='hint '+(cls||'')}
-
-document.getElementById('key').value=localStorage.getItem('push_relay_key')||'';
+function mask(s){s=String(s==null?'':s);if(!s)return'';return s.length<=8?'••••••':s.slice(0,4)+'••••'+s.slice(-4)}
 
 async function boot(){
   setMsg('载入中...');
   try{
-    var r=await fetch(auth('state')); if(!r.ok) throw new Error('HTTP '+r.status);
+    var r=await fetch(api('state'));
+    if(r.status===401){location.href='/login';return}
+    if(!r.ok) throw new Error('HTTP '+r.status);
     STATE=await r.json();
     document.getElementById('pushurl').textContent=location.origin+STATE.pushPath;
     var sel=document.getElementById('f_type');
     sel.innerHTML=Object.keys(STATE.types).map(function(k){return '<option value="'+k+'">'+h(STATE.types[k].label)+'</option>'}).join('');
     renderTargets(); renderLogs(STATE.logs);
     setMsg('已载入 · '+STATE.targets.length+' 个目标','ok');
-  }catch(e){ setMsg('载入失败：'+e.message+'（检查 ADMIN_TOKEN 是否正确）','err') }
+  }catch(e){ setMsg('载入失败：'+e.message,'err') }
 }
 
 function renderTargets(){
@@ -1034,31 +1267,48 @@ function renderTargets(){
   document.getElementById('cnt').textContent=ts.length+' 个';
   if(!ts.length){box.innerHTML='<div class="hint">还没有目标。点下面的「添加目标」开始配置。</div>';return}
   box.innerHTML=ts.map(function(t){
-    var lab=(STATE.types[t.type]||{}).label||t.type;
-    var keys=Object.keys(t.config||{}).filter(function(k){return t.config[k]}).map(function(k){return k+'='+h(t.config[k]).slice(0,64)}).join(' · ');
-    return '<div class="t"><div style="flex:1"><b>'+h(t.name||lab)+'</b>'
+    var def=STATE.types[t.type]||{};
+    var lab=def.label||t.type;
+    var fields=def.fields||[];
+    var keys=fields.filter(function(f){return t.config&&t.config[f.key]}).map(function(f){
+      var show=REVEAL[t.id+'|'+f.key];
+      var v=(f.sensitive&&!show)?mask(t.config[f.key]):String(t.config[f.key]).slice(0,80);
+      return h(f.label||f.key)+'='+h(v);
+    }).join(' · ');
+    return '<div class="t"><div style="flex:1;min-width:0"><b>'+h(t.name||lab)+'</b>'
       +'<span class="pill">'+h(lab)+'</span>'
       +'<span class="pill '+(t.enabled===false?'err':'ok')+'">'+(t.enabled===false?'停用':'启用')+'</span>'
       +'<div class="meta">'+keys+'</div>'
-      +'<div class="meta" id="tr_'+t.id+'"></div></div>'
-      +'<div class="row"><button class="ghost" onclick="testOne(\\''+t.id+'\\')">测试</button>'
-      +'<button class="ghost" onclick="toggle(\\''+t.id+'\\')">'+(t.enabled===false?'启用':'停用')+'</button>'
-      +'<button class="ghost" onclick="openEdit(\\''+t.id+'\\')">编辑</button>'
-      +'<button class="danger" onclick="del(\\''+t.id+'\\')">删除</button></div></div>';
+      +'<div class="meta" id="tr_'+h(t.id)+'"></div></div>'
+      +'<div class="row">'
+      +'<button class="ghost" onclick="toggleReveal(&quot;'+h(t.id)+'&quot;)">'+(hasSensitive(t.type)?'显示密钥':'详情')+'</button>'
+      +'<button class="ghost" onclick="testOne(&quot;'+h(t.id)+'&quot;)">测试</button>'
+      +'<button class="ghost" onclick="toggle(&quot;'+h(t.id)+'&quot;)">'+(t.enabled===false?'启用':'停用')+'</button>'
+      +'<button class="ghost" onclick="openEdit(&quot;'+h(t.id)+'&quot;)">编辑</button>'
+      +'<button class="danger" onclick="del(&quot;'+h(t.id)+'&quot;)">删除</button></div></div>';
   }).join('');
 }
+function hasSensitive(type){var f=(STATE.types[type]||{}).fields||[];return f.some(function(x){return x.sensitive})}
+function toggleReveal(id){var t=STATE.targets.find(function(x){return x.id===id});if(!t)return;var f=(STATE.types[t.type]||{}).fields||[];var any=f.some(function(x){return x.sensitive&&REVEAL[id+'|'+x.key]});f.forEach(function(x){if(x.sensitive)REVEAL[id+'|'+x.key]=!any});renderTargets()}
 
 function renderFields(prefill){
   var type=document.getElementById('f_type').value;
   var def=STATE.types[type]; if(!def) return;
   document.getElementById('f_fields').innerHTML='<div class="grid">'+def.fields.map(function(f){
     var v=prefill&&prefill[f.key]!=null?prefill[f.key]:(f.def||'');
-    var long=f.key==='headers'||f.key==='body'||f.key==='webhook'||f.key==='url';
-    var inp=long?'<textarea id="c_'+f.key+'" '+(f.required?'required':'')+' placeholder="'+h(f.ph||'')+'">'+h(v)+'</textarea>'
-                :'<input id="c_'+f.key+'" '+(f.required?'required':'')+' value="'+h(v)+'" placeholder="'+h(f.ph||'')+'">';
+    var long=(f.key==='headers'||f.key==='body');
+    var inp;
+    if(f.sensitive){
+      inp='<div class="pw"><input id="c_'+f.key+'" type="password" value="'+h(v)+'" '+(f.required?'required':'')+' placeholder="'+h(f.ph||'')+'" autocomplete="new-password"><button type="button" class="ghost" onclick="toggleField(&quot;'+f.key+'&quot;)">显示</button></div>';
+    }else if(long){
+      inp='<textarea id="c_'+f.key+'" '+(f.required?'required':'')+' placeholder="'+h(f.ph||'')+'">'+h(v)+'</textarea>';
+    }else{
+      inp='<input id="c_'+f.key+'" '+(f.required?'required':'')+' value="'+h(v)+'" placeholder="'+h(f.ph||'')+'">';
+    }
     return '<label>'+h(f.label)+(f.required?' *':'')+'</label>'+inp;
   }).join('')+'</div>'+(def.image?'<div class="hint">该平台支持图片：'+({native:'直接上传',url:'转图片链接后附带'}[def.image]||'')+'</div>':'<div class="hint">该平台不支持图片，只发文字。</div>');
 }
+function toggleField(k){var e=document.getElementById('c_'+k),b=e.nextElementSibling;if(e.type==='password'){e.type='text';b.textContent='隐藏'}else{e.type='password';b.textContent='显示'}}
 
 function openAdd(){
   EDIT=null; document.getElementById('dlgTitle').textContent='添加目标';
@@ -1085,10 +1335,11 @@ async function saveTarget(){
   var t=collect(); if(!t.name) t.name=STATE.types[t.type].label;
   if(EDIT){ t.id=EDIT.id; var i=STATE.targets.indexOf(EDIT); STATE.targets[i]=t }
   else { t.id=Math.random().toString(36).slice(2,10); STATE.targets.push(t) }
-  await pushTargets(); dlg.close(); renderTargets(); setMsg('已保存','ok');
+  await pushTargets(); dlg.close(); renderTargets(); setMsg('已保存（凭据已加密存储）','ok');
 }
 async function pushTargets(){
-  var r=await fetch(auth('targets'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({targets:STATE.targets})});
+  var r=await fetch(api('targets'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({targets:STATE.targets})});
+  if(r.status===401){location.href='/login';return}
   if(!r.ok) setMsg('保存失败 HTTP '+r.status,'err');
 }
 async function del(id){ if(!confirm('确认删除这个目标？')) return;
@@ -1097,7 +1348,7 @@ async function toggle(id){ var t=STATE.targets.find(function(x){return x.id===id
   t.enabled=(t.enabled===false); await pushTargets(); renderTargets() }
 async function testOne(id){
   var el=document.getElementById('tr_'+id); if(el) el.innerHTML='测试中...';
-  var r=await fetch(auth('test'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:id})});
+  var r=await fetch(api('test'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:id})});
   var j=await r.json().catch(function(){return{}});
   if(el) el.innerHTML='<span class="'+(j.ok?'ok':'err')+'">'+(j.ok?'投递成功':'失败')+'</span> '+(j.detail?'· '+h(j.detail):'');
 }
@@ -1114,8 +1365,10 @@ function renderLogs(logs){
       +'<div class="meta">'+h(l.content||'')+'</div></div>';
   }).join('');
 }
-async function loadLogs(){ var r=await fetch(auth('state')); var j=await r.json(); renderLogs(j.logs) }
+async function loadLogs(){ var r=await fetch(api('state'));if(r.status===401){location.href='/login';return} var j=await r.json(); renderLogs(j.logs) }
 async function clearLogs(){ if(!confirm('清空推送记录？')) return;
-  await fetch(auth('logs'),{method:'DELETE'}); loadLogs() }
+  await fetch(api('logs'),{method:'DELETE'}); loadLogs() }
 function copyUrl(){ navigator.clipboard.writeText(document.getElementById('pushurl').textContent); setMsg('已复制','ok') }
+async function logout(){ await fetch(api('logout'),{method:'POST'}); location.href='/login' }
+boot();
 </script></body></html>`;
