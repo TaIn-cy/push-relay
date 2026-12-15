@@ -1601,7 +1601,21 @@ export default {
         return json({ ...result, preview: { title: msg.title, content: msg.content } });
       }
       if (url.pathname === '/admin/api/logs' && request.method === 'DELETE') {
-        if (env.KV) await env.KV.delete(KEY_LOGS);
+        if (env.KV) {
+          // 兼容旧的单 key；当前日志为 log: 前缀分片，必须逐条删除，否则「清空」后刷新又回来。
+          try { await env.KV.delete(KEY_LOGS); } catch { /* ignore */ }
+          try {
+            let cursor = null;
+            do {
+              const page = await env.KV.list({ prefix: LOG_PREFIX, ...(cursor ? { cursor } : {}) });
+              const names = (page.keys || []).map((x) => x.name);
+              for (let i = 0; i < names.length; i += 25) {
+                await Promise.all(names.slice(i, i + 25).map((n) => env.KV.delete(n)));
+              }
+              cursor = page.list_complete ? null : (page.cursor || null);
+            } while (cursor);
+          } catch { /* 清理失败无害：日志有 TTL 兜底 */ }
+        }
         return json({ ok: true });
       }
       if (url.pathname === '/admin/api/cleartargets' && request.method === 'POST') {

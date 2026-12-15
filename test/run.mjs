@@ -1000,6 +1000,14 @@ section('优化项');
   check('日志分片：连续 5 次推送日志全部保留', stL.logs.length === 5, String(stL.logs.length));
   const logKeys = [...kvL._m.keys()].filter((k) => k.startsWith('log:'));
   check('日志写入独立 key（非单 logs key）', logKeys.length === 5, String(logKeys.length));
+
+  // (E2) 清空日志：必须同时删掉 log: 分片，刷新后才不会重新出现（回归 bug）
+  const delRes = await worker.fetch(new Request(`${ORIGIN}/admin/api/logs`, { method: 'DELETE', headers: { 'X-Admin-Key': ADMIN } }), eL);
+  check('清空日志接口返回 ok', delRes.status === 200, String(delRes.status));
+  const logKeysAfter = [...kvL._m.keys()].filter((k) => k.startsWith('log:'));
+  check('清空后 log: 分片全部删除', logKeysAfter.length === 0, String(logKeysAfter.length));
+  const stLClear = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state`, { headers: { 'X-Admin-Key': ADMIN } }), eL)).json();
+  check('清空后 state 日志为空', stLClear.logs.length === 0, String(stLClear.logs.length));
 }
 
 // ---------------- 交易提醒定时引擎 ----------------
