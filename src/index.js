@@ -1761,11 +1761,11 @@ async function boot(){
 }
 
 function healthPill(id){
-  var h=(STATE.health||{})[id]; if(!h||!h.lastAt)return '';
-  var ok=h.lastStatus==='ok';
-  var when=new Date(h.lastAt).toLocaleString('zh-CN');
-  var cnt='成功 '+(h.okCount||0)+' / 失败 '+(h.failCount||0);
-  var err=ok?'':' · '+h(h.lastError||'');
+  var hv=(STATE.health||{})[id]; if(!hv||!hv.lastAt)return '';
+  var ok=hv.lastStatus==='ok';
+  var when=new Date(hv.lastAt).toLocaleString('zh-CN');
+  var cnt='成功 '+(hv.okCount||0)+' / 失败 '+(hv.failCount||0);
+  var err=ok?'':' · '+h(hv.lastError||'');
   return '<div class="meta"><span class="pill '+(ok?'ok':'err')+'">'+(ok?'● 最近成功':'● 最近失败')
     +'</span> '+h(when+' · '+cnt+err)+'</div>';
 }
