@@ -13,7 +13,7 @@ const TMP = path.join(__dirname, '_worker_under_test.mjs');
 
 // 复制一份并额外导出内部函数，便于直接断言
 fs.writeFileSync(TMP, fs.readFileSync(SRC, 'utf8')
-  + '\nexport { md5, parseIncoming, makeSession, verifySession, sealConfig, unsealConfig, isSensitiveField, renderTemplate, extractNums, applyTitleRules, applyMessageTemplate, detectGroupByRules, targetGroups, checkSecret, matchKey, groupFromUrl };\n');
+  + '\nexport { md5, parseIncoming, makeSession, verifySession, sealConfig, unsealConfig, isSensitiveField, isUrlField, isLongField, normalizeWebhook, renderTemplate, extractNums, applyTitleRules, applyMessageTemplate, detectGroupByRules, targetGroups, checkSecret, matchKey, groupFromUrl };\n');
 const mod = await import('file://' + TMP.replace(/\\/g, '/'));
 const worker = mod.default;
 
@@ -668,6 +668,48 @@ section('敏感字段标记与移动端');
   check('控制台有敏感字段打码函数', html.includes('function mask(') && html.includes('type="password"'));
   check('控制台有单列移动端布局', html.includes('@media(max-width:640px)') && html.includes('grid-template-columns:1fr'));
   check('控制台移除手工输入令牌框', !html.includes('placeholder="ADMIN_TOKEN"'));
+}
+
+// ---------------- 12. webhook 地址字段可填性 ----------------
+section('webhook 地址字段可填性');
+{
+  check('webhook 是地址字段', mod.isUrlField('webhook') === true);
+  check('url / base_url 是地址字段', mod.isUrlField('url') === true && mod.isUrlField('base_url') === true);
+  check('token 不是地址字段', mod.isUrlField('token') === false);
+  check('headers/body 是长文本字段', mod.isLongField('headers') === true && mod.isLongField('body') === true);
+  check('webhook 仍保留敏感标记（列表打码）', mod.isSensitiveField('webhook') === true);
+
+  const kv = fakeKV();
+  await kv.put('config', JSON.stringify({ targets: [], settings: {} }));
+  const env = makeEnv(kv);
+  const st = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state?key=${ADMIN}`), env)).json();
+  check('state 标记 webhook 为 url 类型', st.types.wecom_bot.fields[0].url === true);
+  check('state 标记飞书 webhook 为 url 类型', st.types.feishu_bot.fields.find((f) => f.key === 'webhook').url === true);
+  check('state 标记 headers 为 long 类型', st.types.custom.fields.find((f) => f.key === 'headers').long === true);
+  check('state 标记 body 为 long 类型', st.types.custom.fields.find((f) => f.key === 'body').long === true);
+  check('corpsecret 保持纯密钥（非 url/long）', st.types.wecom_app.fields.find((f) => f.key === 'corpsecret').url === false);
+
+  const html = await (await worker.fetch(new Request(`${ORIGIN}/admin?key=${ADMIN}`), env)).text();
+  check('渲染顺序 long > url > sensitive', html.indexOf('if(f.long)') < html.indexOf('else if(f.url)') && html.indexOf('else if(f.url)') < html.indexOf('else if(f.sensitive)'));
+  check('地址字段用可见文本框', html.includes('type="text" inputmode="url"') && html.includes('autocomplete="off"'));
+  check('长文本用 textarea', html.includes("rows=\"4\""));
+}
+
+// ---------------- 13. webhook 地址规范化 ----------------
+section('webhook 地址规范化');
+{
+  let r = mod.normalizeWebhook('  https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=K1  ', ['qyapi.weixin.qq.com']);
+  check('企微地址去空格', r.url === 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=K1' && r.error === '', JSON.stringify(r));
+  r = mod.normalizeWebhook('https://open.feishu.cn/open-apis/bot/v2/hook/HOOK/', ['open.feishu.cn', 'open.larksuite.com']);
+  check('飞书地址去尾斜杠', r.url === 'https://open.feishu.cn/open-apis/bot/v2/hook/HOOK' && r.error === '', JSON.stringify(r));
+  r = mod.normalizeWebhook('https://open.larksuite.com/open-apis/bot/v2/hook/X', ['open.feishu.cn', 'open.larksuite.com']);
+  check('飞书国际版域名可用', r.error === '', JSON.stringify(r));
+  r = mod.normalizeWebhook('http://qyapi.weixin.qq.com/x', ['qyapi.weixin.qq.com']);
+  check('非 HTTPS 被拒且有提示', r.error.includes('HTTPS'), JSON.stringify(r));
+  r = mod.normalizeWebhook('https://evil.example.com/x', ['qyapi.weixin.qq.com']);
+  check('错误域名被拒且有提示', r.error.includes('域名'), JSON.stringify(r));
+  r = mod.normalizeWebhook('not-a-url', ['qyapi.weixin.qq.com']);
+  check('非法 URL 被拒且有提示', r.error.includes('URL'), JSON.stringify(r));
 }
 
 // ---------------- C1 消息模板 ----------------

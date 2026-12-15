@@ -262,11 +262,13 @@ const ADAPTERS = {
       { key: 'webhook', label: 'Webhook 地址', required: true, ph: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxx' },
     ],
     async send(cfg, msg) {
-      const r1 = await postJson(cfg.webhook, { msgtype: 'markdown', markdown: { content: msg.text } });
+      const { url: hook, error } = normalizeWebhook(cfg.webhook, ['qyapi.weixin.qq.com']);
+      if (error) return { ok: false, detail: error };
+      const r1 = await postJson(hook, { msgtype: 'markdown', markdown: { content: msg.text } });
       const j1 = safeJson(r1.body);
       if (j1 && j1.errcode !== 0) return { ok: false, detail: '文本 ' + clip(r1.body) };
       if (msg.image) {
-        const r2 = await postJson(cfg.webhook, {
+        const r2 = await postJson(hook, {
           msgtype: 'image',
           image: { base64: b64(msg.image.bytes), md5: md5(msg.image.bytes) },
         });
@@ -383,13 +385,15 @@ const ADAPTERS = {
       { key: 'secret', label: '签名校验密钥', ph: '开启「签名校验」时填，否则留空' },
     ],
     async send(cfg, msg) {
+      const { url: hook, error } = normalizeWebhook(cfg.webhook, ['open.feishu.cn', 'open.larksuite.com']);
+      if (error) return { ok: false, detail: error };
       const body = { msg_type: 'text', content: { text: msg.text } };
       if (cfg.secret) {
         const ts = Math.floor(Date.now() / 1000);
         body.timestamp = String(ts);
         body.sign = await hmacSha256B64(`${ts}\n${cfg.secret}`, '');
       }
-      const r = await postJson(cfg.webhook, body);
+      const r = await postJson(hook, body);
       const j = safeJson(r.body);
       if (j && j.code !== 0 && j.StatusCode !== 0) return { ok: false, detail: clip(r.body) };
       return { ok: true, detail: '文本' };
@@ -1060,6 +1064,30 @@ function isSensitiveField(key) {
   return /(token|secret|pass|key|webhook|auth|corpid|appid|openid|uid|sendkey|pushkey|headers|body|url)/i.test(String(key));
 }
 
+// webhook / 服务地址虽然含 token，但属于"地址"：用户必须能看见、能粘贴。
+// type=password + autocomplete=new-password 会让浏览器密码管理器弹出"生成密码"，
+// 把粘贴进来的企微/飞书长 webhook 地址直接覆盖 —— 这是"填不进去"的根因。
+function isUrlField(key) {
+  return /(webhook|url|base_url)/i.test(String(key));
+}
+
+// JSON / 模板这类长文本必须是 textarea；若被当成密码框会退化成单行输入框。
+function isLongField(key) {
+  return /(headers|body)/i.test(String(key));
+}
+
+// 企微/飞书 webhook 地址规范化：去首尾空白、去多余斜杠，校验协议与域名，
+// 返回可直接 fetch 的地址或明确的中文错误（便于在"测试"按钮里看到原因）。
+function normalizeWebhook(raw, allowedHosts) {
+  const url = String(raw == null ? '' : raw).trim().replace(/\/+$/, '');
+  let parsed;
+  try { parsed = new URL(url); } catch { return { url, error: 'Webhook 地址不是合法 URL' }; }
+  if (parsed.protocol !== 'https:') return { url, error: 'Webhook 地址必须使用 HTTPS' };
+  if (allowedHosts && allowedHosts.length && !allowedHosts.includes(parsed.hostname.toLowerCase()))
+    return { url, error: 'Webhook 域名应为 ' + allowedHosts.join(' / ') };
+  return { url, error: '' };
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -1130,7 +1158,7 @@ export default {
         const logs = env.KV ? ((await env.KV.get(KEY_LOGS, 'json')) || []) : [];
         const types = Object.fromEntries(
           Object.entries(ADAPTERS).map(([k, v]) => [k, { label: v.label, image: v.image,
-            fields: v.fields.map((f) => ({ ...f, sensitive: isSensitiveField(f.key) })) }])
+            fields: v.fields.map((f) => ({ ...f, sensitive: isSensitiveField(f.key), url: isUrlField(f.key), long: isLongField(f.key) })) }])
         );
         return json({
           targets: cfg.targets, settings: cfg.settings, types, logs, keys: cfg.keys,
@@ -1654,12 +1682,16 @@ function renderFields(prefill){
   var def=STATE.types[type]; if(!def) return;
   document.getElementById('f_fields').innerHTML='<div class="grid">'+def.fields.map(function(f){
     var v=prefill&&prefill[f.key]!=null?prefill[f.key]:(f.def||'');
-    var long=(f.key==='headers'||f.key==='body');
     var inp;
-    if(f.sensitive){
+    // 顺序很关键：长文本 > 地址 > 密钥。
+    // 地址类（webhook/url/base_url）用可见的普通文本框，避免密码管理器劫持粘贴；
+    // 长文本（headers/body）用 textarea，否则 JSON/模板只能单行输入。
+    if(f.long){
+      inp='<textarea id="c_'+f.key+'" rows="4" '+(f.required?'required':'')+' placeholder="'+h(f.ph||'')+'" spellcheck="false">'+h(v)+'</textarea>';
+    }else if(f.url){
+      inp='<input id="c_'+f.key+'" type="text" inputmode="url" value="'+h(v)+'" '+(f.required?'required':'')+' placeholder="'+h(f.ph||'')+'" autocomplete="off" spellcheck="false">';
+    }else if(f.sensitive){
       inp='<div class="pw"><input id="c_'+f.key+'" type="password" value="'+h(v)+'" '+(f.required?'required':'')+' placeholder="'+h(f.ph||'')+'" autocomplete="new-password"><button type="button" class="ghost" onclick="toggleField(&quot;'+f.key+'&quot;)">显示</button></div>';
-    }else if(long){
-      inp='<textarea id="c_'+f.key+'" '+(f.required?'required':'')+' placeholder="'+h(f.ph||'')+'">'+h(v)+'</textarea>';
     }else{
       inp='<input id="c_'+f.key+'" '+(f.required?'required':'')+' value="'+h(v)+'" placeholder="'+h(f.ph||'')+'">';
     }
