@@ -13,7 +13,7 @@ const TMP = path.join(__dirname, '_worker_under_test.mjs');
 
 // 复制一份并额外导出内部函数，便于直接断言
 fs.writeFileSync(TMP, fs.readFileSync(SRC, 'utf8')
-  + '\nexport { md5, parseIncoming, makeSession, verifySession, sealConfig, unsealConfig, isSensitiveField, isUrlField, isLongField, normalizeWebhook, renderTemplate, extractNums, applyTitleRules, applyMessageTemplate, detectGroupByRules, targetGroups, checkSecret, matchKey, groupFromUrl };\n');
+  + '\nexport { md5, parseIncoming, makeSession, verifySession, sealConfig, unsealConfig, isSensitiveField, isUrlField, isLongField, normalizeWebhook, renderTemplate, extractNums, applyTitleRules, applyMessageTemplate, detectGroupByRules, targetGroups, checkSecret, matchKey, groupFromUrl, fetchOut, fetchOnce, recordHealth, usDstAt, nyToUtc, bjToUtc, schedBjDate, schedFirstFriday, schedNthWeekday, buildScheduleEvents, matchScheduleEvents, withCustomNews, SCHED_SESSIONS, SCHED_KZ, SCHED_FOMC_2026 };\n');
 const mod = await import('file://' + TMP.replace(/\\/g, '/'));
 const worker = mod.default;
 
@@ -43,6 +43,13 @@ function fakeKV() {
     },
     async put(k, v, opts) { m.set(k, v); void opts; },
     async delete(k) { m.delete(k); },
+    async list({ prefix } = {}) {
+      const keys = [...m.keys()]
+        .filter((k) => !prefix || k.startsWith(prefix))
+        .sort()
+        .map((name) => ({ name }));
+      return { keys };
+    },
   };
 }
 
@@ -354,8 +361,10 @@ section('鉴权');
 
   const adm = await worker.fetch(new Request(`${ORIGIN}/admin/api/state`), env);
   check('管理 API 无 key 返回 401', adm.status === 401, String(adm.status));
-  const adm2 = await worker.fetch(new Request(`${ORIGIN}/admin/api/state?key=${ADMIN}`), env);
-  check('管理 API 带 key 可用', adm2.status === 200);
+  const admQ = await worker.fetch(new Request(`${ORIGIN}/admin/api/state?key=${ADMIN}`), env);
+  check('管理 API 拒绝 ?key= 传递令牌（防 URL 泄露）', admQ.status === 401, String(admQ.status));
+  const adm2 = await worker.fetch(new Request(`${ORIGIN}/admin/api/state`, { headers: { 'X-Admin-Key': ADMIN } }), env);
+  check('管理 API 带 X-Admin-Key 头可用', adm2.status === 200);
   const st = await adm2.json();
   check('state 返回类型定义与推送地址', Object.keys(st.types).length === 16 && st.pushPath.includes(SECRET), JSON.stringify(Object.keys(st.types).length));
 }
@@ -368,15 +377,13 @@ section('管理操作与日志');
   await kv.put('config', JSON.stringify({ targets: [], settings: {} }));
   const env = makeEnv(kv);
 
-  await worker.fetch(new Request(`${ORIGIN}/admin/api/targets?key=${ADMIN}`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
+  await worker.fetch(new Request(`${ORIGIN}/admin/api/targets`, { method: 'POST', headers: { 'X-Admin-Key': ADMIN, 'Content-Type': 'application/json'},
     body: JSON.stringify({ targets: [{ id: 'a', name: 'A', type: 'bark', enabled: true, config: { key: 'BK' } }] }),
   }), env);
-  const st = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state?key=${ADMIN}`), env)).json();
+  const st = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state`, { headers: { 'X-Admin-Key': ADMIN } }), env)).json();
   check('新增目标已持久化', st.targets.length === 1 && st.targets[0].id === 'a');
 
-  const t = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/test?key=${ADMIN}`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: 'a' }),
+  const t = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/test`, { method: 'POST', headers: { 'X-Admin-Key': ADMIN, 'Content-Type': 'application/json'}, body: JSON.stringify({ id: 'a' }),
   }), env)).json();
   check('单目标测试返回成功', t.ok === true, JSON.stringify(t));
 
@@ -384,7 +391,7 @@ section('管理操作与日志');
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ title: TITLE, content: CONTENT }),
   }), env);
-  const st2 = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state?key=${ADMIN}`), env)).json();
+  const st2 = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state`, { headers: { 'X-Admin-Key': ADMIN } }), env)).json();
   check('推送后写入日志', st2.logs.length === 1 && st2.logs[0].title === TITLE, JSON.stringify(st2.logs[0]?.title));
   check('日志记录了每个目标的成败', st2.logs[0].results.length === 1 && st2.logs[0].results[0].ok === true);
 
@@ -478,7 +485,7 @@ section('适配器覆盖度');
   const names = ['wecom_bot','wecom_app','qq_official','dingtalk_bot','feishu_bot','telegram','bark','serverchan','serverchan3','pushplus','pushdeer','gotify','discord','ntfy','wxpusher','custom'];
   const kv = fakeKV();
   await kv.put('config', JSON.stringify({ targets: [], settings: {} }));
-  const stt = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state?key=${ADMIN}`), makeEnv(kv))).json();
+  const stt = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state`, { headers: { 'X-Admin-Key': ADMIN } }), makeEnv(kv))).json();
   for (const n of names) check(`类型 ${n} 已注册`, !!stt.types[n]);
   check('共 16 个适配器', Object.keys(stt.types).length === 16, String(Object.keys(stt.types).length));
   for (const [k, v] of Object.entries(stt.types)) {
@@ -636,13 +643,12 @@ section('配置存储加密');
   // 端到端：保存 -> KV 落库为密文 -> 读取还原
   const kv2 = fakeKV();
   const env2 = makeEnv(kv2);
-  await worker.fetch(new Request(`${ORIGIN}/admin/api/targets?key=${ADMIN}`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
+  await worker.fetch(new Request(`${ORIGIN}/admin/api/targets`, { method: 'POST', headers: { 'X-Admin-Key': ADMIN, 'Content-Type': 'application/json'},
     body: JSON.stringify({ targets: cfg.targets }),
   }), env2);
   const stored = await kv2.get('config', 'json');
   check('保存后 KV 中为密文', stored.__pr_enc === 1 && !JSON.stringify(stored).includes(SENS));
-  const st = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state?key=${ADMIN}`), env2)).json();
+  const st = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state`, { headers: { 'X-Admin-Key': ADMIN } }), env2)).json();
   check('读取时还原明文供编辑', st.targets[0].config.token === SENS);
 
   installFetch(); seen.length = 0;
@@ -659,12 +665,12 @@ section('敏感字段标记与移动端');
   const kv = fakeKV();
   await kv.put('config', JSON.stringify({ targets: [], settings: {} }));
   const env = makeEnv(kv);
-  const st = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state?key=${ADMIN}`), env)).json();
+  const st = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state`, { headers: { 'X-Admin-Key': ADMIN } }), env)).json();
   check('webhook 标记为敏感', st.types.wecom_bot.fields[0].sensitive === true);
   check('corpsecret 标记为敏感', st.types.wecom_app.fields.some((f) => f.key === 'corpsecret' && f.sensitive));
   check('非凭据字段不标记', st.types.telegram.fields.find((f) => f.key === 'chat_id').sensitive === false);
 
-  const html = await (await worker.fetch(new Request(`${ORIGIN}/admin?key=${ADMIN}`), env)).text();
+  const html = await (await worker.fetch(new Request(`${ORIGIN}/admin`, { headers: { 'X-Admin-Key': ADMIN } }), env)).text();
   check('控制台有敏感字段打码函数', html.includes('function mask(') && html.includes('type="password"'));
   check('控制台有单列移动端布局', html.includes('@media(max-width:640px)') && html.includes('grid-template-columns:1fr'));
   check('控制台移除手工输入令牌框', !html.includes('placeholder="ADMIN_TOKEN"'));
@@ -682,14 +688,14 @@ section('webhook 地址字段可填性');
   const kv = fakeKV();
   await kv.put('config', JSON.stringify({ targets: [], settings: {} }));
   const env = makeEnv(kv);
-  const st = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state?key=${ADMIN}`), env)).json();
+  const st = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state`, { headers: { 'X-Admin-Key': ADMIN } }), env)).json();
   check('state 标记 webhook 为 url 类型', st.types.wecom_bot.fields[0].url === true);
   check('state 标记飞书 webhook 为 url 类型', st.types.feishu_bot.fields.find((f) => f.key === 'webhook').url === true);
   check('state 标记 headers 为 long 类型', st.types.custom.fields.find((f) => f.key === 'headers').long === true);
   check('state 标记 body 为 long 类型', st.types.custom.fields.find((f) => f.key === 'body').long === true);
   check('corpsecret 保持纯密钥（非 url/long）', st.types.wecom_app.fields.find((f) => f.key === 'corpsecret').url === false);
 
-  const html = await (await worker.fetch(new Request(`${ORIGIN}/admin?key=${ADMIN}`), env)).text();
+  const html = await (await worker.fetch(new Request(`${ORIGIN}/admin`, { headers: { 'X-Admin-Key': ADMIN } }), env)).text();
   check('渲染顺序 long > url > sensitive', html.indexOf('if(f.long)') < html.indexOf('else if(f.url)') && html.indexOf('else if(f.url)') < html.indexOf('else if(f.sensitive)'));
   check('地址字段用可见文本框', html.includes('type="text" inputmode="url"') && html.includes('autocomplete="off"'));
   check('长文本用 textarea', html.includes("rows=\"4\""));
@@ -759,7 +765,7 @@ section('C1b 标题规则（{num} 抓数字）');
   check('端到端：投递载荷含规则生成的标题', sent && String(sent.body).includes('价格低于47472.43') && String(sent.body).includes('【'), sent && String(sent.body));
 
   // 日志必须记录改写后的标题（而不是原始"推送通知"）
-  const stLog = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state?key=${ADMIN}`), makeEnv(kv))).json();
+  const stLog = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state`, { headers: { 'X-Admin-Key': ADMIN } }), makeEnv(kv))).json();
   check('日志记录改写后的标题', stLog.logs[0] && stLog.logs[0].title.includes('价格低于47472.43'), stLog.logs[0] && stLog.logs[0].title);
 }
 
@@ -825,8 +831,8 @@ section('C2 目标分组与路由');
   const kv3 = fakeKV();
   await kv3.put('config', JSON.stringify({ targets: [], settings: {} }));
   const e3 = makeEnv(kv3);
-  await worker.fetch(new Request(`${ORIGIN}/admin/api/settings?key=${ADMIN}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ msgTemplate: 'X{content}', routeRules: 'a=>b' }) }), e3);
-  const st3 = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state?key=${ADMIN}`), e3)).json();
+  await worker.fetch(new Request(`${ORIGIN}/admin/api/settings`, { method: 'POST', headers: { 'X-Admin-Key': ADMIN, 'Content-Type': 'application/json'}, body: JSON.stringify({ msgTemplate: 'X{content}', routeRules: 'a=>b' }) }), e3);
+  const st3 = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state`, { headers: { 'X-Admin-Key': ADMIN } }), e3)).json();
   check('设置接口持久化模板与规则', st3.settings.msgTemplate === 'X{content}' && st3.settings.routeRules === 'a=>b');
 }
 
@@ -880,7 +886,7 @@ section('多密钥：鉴权 / 隔离配置 / 管理');
   const rK1 = await worker.fetch(post('/push/key_price_aaa', '', { title: '推送通知', content: 'Price is below 47472.43' }), env);
   const jK1 = await rK1.json();
   check('密钥k1使用自己的正文模板（非全局）', seen.some((s) => String(s.body).includes('【价格】') && !String(s.body).includes('【全局】')), JSON.stringify(seen.map((s) => s.body)));
-  const stateAfter = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state?key=${ADMIN}`), env)).json();
+  const stateAfter = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state`, { headers: { 'X-Admin-Key': ADMIN } }), env)).json();
   check('密钥k1标题规则生效（日志记录改写后标题）', stateAfter.logs[0] && stateAfter.logs[0].title === '低于47472.43', stateAfter.logs[0] && stateAfter.logs[0].title);
   check('日志记录密钥来源', stateAfter.logs[0] && stateAfter.logs[0].keyName === '价格监控', stateAfter.logs[0] && stateAfter.logs[0].keyName);
   check('响应回传密钥名', jK1.key === '价格监控', String(jK1.key));
@@ -905,13 +911,146 @@ section('多密钥：鉴权 / 隔离配置 / 管理');
   const kv2 = fakeKV();
   await kv2.put('config', JSON.stringify({ targets: [], settings: {} }));
   const e2 = makeEnv(kv2);
-  const save = await worker.fetch(new Request(`${ORIGIN}/admin/api/keys?key=${ADMIN}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keys: [KEYS[0]] }) }), e2);
+  const save = await worker.fetch(new Request(`${ORIGIN}/admin/api/keys`, { method: 'POST', headers: { 'X-Admin-Key': ADMIN, 'Content-Type': 'application/json'}, body: JSON.stringify({ keys: [KEYS[0]] }) }), e2);
   check('密钥保存接口成功', (await save.json()).ok === true);
   const rawStored = await kv2.get('config', 'json');
   check('密钥 secret 加密落库（不出现明文）', !JSON.stringify(rawStored).includes('key_price_aaa'), JSON.stringify(rawStored).slice(0, 80));
-  const st2 = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state?key=${ADMIN}`), e2)).json();
+  const st2 = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state`, { headers: { 'X-Admin-Key': ADMIN } }), e2)).json();
   check('state 返回解密后的密钥数组', st2.keys.length === 1 && st2.keys[0].secret === 'key_price_aaa', JSON.stringify(st2.keys));
   check('落库密文不含密钥明文', !JSON.stringify(rawStored).includes('key_price_aaa'), JSON.stringify(rawStored).slice(0, 100));
+}
+
+// ---------------- 11. 优化项：超时重试 / 测试链路 / 导出导入 / 健康状态 ----------------
+section('优化项');
+{
+  // (A) fetchOut：4xx 不重试、5xx 与网络错误重试 1 次
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; return new Response('{"e":1}', { status: 400 }); };
+  const r400 = await mod.fetchOut('https://x.example/a', { method: 'POST' });
+  check('fetchOut：4xx 不重试（只调用 1 次）', calls === 1 && r400.status === 400, String(calls));
+
+  calls = 0;
+  globalThis.fetch = async () => { calls++; return calls === 1 ? new Response('err', { status: 503 }) : new Response('ok', { status: 200 }); };
+  const r503 = await mod.fetchOut('https://x.example/b');
+  check('fetchOut：5xx 重试 1 次后成功', calls === 2 && r503.status === 200, String(calls));
+
+  calls = 0;
+  globalThis.fetch = async () => { calls++; if (calls === 1) throw new Error('network down'); return new Response('ok', { status: 200 }); };
+  const rNet = await mod.fetchOut('https://x.example/c');
+  check('fetchOut：网络错误重试 1 次后成功', calls === 2 && rNet.ok, String(calls));
+
+  calls = 0;
+  globalThis.fetch = async () => { calls++; throw new Error('always down'); };
+  let threw = false;
+  try { await mod.fetchOut('https://x.example/d'); } catch { threw = true; }
+  check('fetchOut：持续失败重试 1 次后抛出', threw && calls === 2, String(calls));
+  globalThis.fetch = realFetch;
+
+  // (B) 测试按钮走完整链路：套用全局标题规则 + 正文模板，返回 preview
+  installFetch(); seen.length = 0;
+  const kvT = fakeKV();
+  await kvT.put('config', JSON.stringify({
+    targets: [{ id: 't1', name: 'Bark', type: 'bark', enabled: true, config: { key: 'BK' } }],
+    settings: { titleRules: 'below => 价格低于{num}', msgTemplate: '{title}\n{content}' },
+  }));
+  const eT = makeEnv(kvT);
+  const testResp = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/test`, { method: 'POST', headers: { 'X-Admin-Key': ADMIN, 'Content-Type': 'application/json' }, body: JSON.stringify({ id: 't1' }) }), eT)).json();
+  check('测试按钮返回 preview', !!(testResp.preview && testResp.preview.title && testResp.preview.content), JSON.stringify(testResp.preview));
+  check('测试按钮的标题套用了标题规则', testResp.preview && testResp.preview.title === '价格低于47472.43', testResp.preview && testResp.preview.title);
+  check('测试按钮投递成功', testResp.ok === true);
+
+  // (C) 健康状态：测试后写入 health key，state 能读回
+  const healthRaw = await kvT.get('health:t1', 'json');
+  check('测试后写入目标健康状态', healthRaw && healthRaw.lastStatus === 'ok' && healthRaw.okCount === 1, JSON.stringify(healthRaw));
+  const stateWithHealth = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state`, { headers: { 'X-Admin-Key': ADMIN } }), eT)).json();
+  check('state 返回 health 映射', stateWithHealth.health && stateWithHealth.health.t1 && stateWithHealth.health.t1.lastStatus === 'ok', JSON.stringify(stateWithHealth.health));
+
+  // (D) 配置导出/导入
+  const kvE = fakeKV();
+  await kvE.put('config', JSON.stringify({
+    targets: [{ id: 'a', name: 'A', type: 'bark', enabled: true, config: { key: 'SECRET_A' } }],
+    keys: [{ id: 'k1', secret: 'key_sec_1', name: 'K1' }],
+    settings: { maxLogs: 42, msgTemplate: 'M{content}' },
+  }));
+  const eE = makeEnv(kvE);
+  const exp = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/export`, { headers: { 'X-Admin-Key': ADMIN } }), eE)).json();
+  check('导出含 targets/keys/settings', Array.isArray(exp.targets) && exp.targets.length === 1 && exp.keys.length === 1 && exp.settings.maxLogs === 42, JSON.stringify(exp).slice(0, 120));
+  check('导出带格式标记', exp._format === 'push-relay-config-v1');
+
+  // 导入到空配置
+  const kvI = fakeKV();
+  await kvI.put('config', JSON.stringify({ targets: [], settings: {} }));
+  const eI = makeEnv(kvI);
+  const imp = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/import`, { method: 'POST', headers: { 'X-Admin-Key': ADMIN, 'Content-Type': 'application/json' }, body: JSON.stringify(exp) }), eI)).json();
+  check('导入成功并回传数量', imp.ok === true && imp.targets === 1 && imp.keys === 1, JSON.stringify(imp));
+  const stI = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state`, { headers: { 'X-Admin-Key': ADMIN } }), eI)).json();
+  check('导入后目标/密钥/设置生效', stI.targets.length === 1 && stI.keys.length === 1 && stI.settings.maxLogs === 42, JSON.stringify({ t: stI.targets.length, k: stI.keys.length, m: stI.settings.maxLogs }));
+  const impBad = await worker.fetch(new Request(`${ORIGIN}/admin/api/import`, { method: 'POST', headers: { 'X-Admin-Key': ADMIN, 'Content-Type': 'application/json' }, body: '{"foo":1}' }), eI);
+  check('导入非法配置返回 400', impBad.status === 400, String(impBad.status));
+
+  // (E) 日志分片：多次写入都能读回（验证不再丢日志）
+  const kvL = fakeKV();
+  await kvL.put('config', JSON.stringify({ targets: [], settings: {} }));
+  const eL = makeEnv(kvL);
+  for (let i = 0; i < 5; i++) {
+    await worker.fetch(new Request(`${ORIGIN}/push/${SECRET}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: 'L' + i, content: 'C' }) }), eL);
+  }
+  const stL = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state`, { headers: { 'X-Admin-Key': ADMIN } }), eL)).json();
+  check('日志分片：连续 5 次推送日志全部保留', stL.logs.length === 5, String(stL.logs.length));
+  const logKeys = [...kvL._m.keys()].filter((k) => k.startsWith('log:'));
+  check('日志写入独立 key（非单 logs key）', logKeys.length === 5, String(logKeys.length));
+}
+
+// ---------------- 交易提醒定时引擎 ----------------
+{
+  const { usDstAt, nyToUtc, bjToUtc, schedBjDate, schedFirstFriday, buildScheduleEvents, matchScheduleEvents, withCustomNews, SCHED_SESSIONS, SCHED_KZ, SCHED_FOMC_2026 } = mod;
+  // 美国夏令时边界
+  check('美夏令时：3/7 冬 / 3/9 夏', !usDstAt(Date.UTC(2026,2,7,12)) && usDstAt(Date.UTC(2026,2,9,12)));
+  check('美夏令时：11/1 切换', usDstAt(Date.UTC(2026,10,1,5)) && !usDstAt(Date.UTC(2026,10,1,7)));
+  // 时区换算
+  check('北京08:00=UTC00:00', new Date(bjToUtc(2026,3,15,8,0)).toISOString()==='2026-03-15T00:00:00.000Z');
+  check('北京20:30=UTC12:30', new Date(bjToUtc(2026,3,15,20,30)).toISOString()==='2026-03-15T12:30:00.000Z');
+  check('纽约07:00夏令=UTC11:00', new Date(nyToUtc(2026,7,15,7,0)).toISOString()==='2026-07-15T11:00:00.000Z');
+  check('纽约07:00冬令=UTC12:00', new Date(nyToUtc(2026,1,15,7,0)).toISOString()==='2026-01-15T12:00:00.000Z');
+  // 非农第一个周五
+  check('2026-01 非农=2日', schedFirstFriday(2026,1)===2);
+  check('2026-12 非农=4日', schedFirstFriday(2026,12)===4);
+  check('2026-02 非农=6日', schedFirstFriday(2026,2)===6);
+  // FOMC 表 8 次且都在 2026
+  check('FOMC 2026 共 8 次', SCHED_FOMC_2026.length===8);
+  check('FOMC 表全为 2026', SCHED_FOMC_2026.every((d)=>d.startsWith('2026-')));
+  // 事件表分类齐全
+  const ev = buildScheduleEvents(Date.UTC(2026,2,16,12,0));
+  check('事件表含盘口', ev.some((e)=>e.cat==='sessions'));
+  check('事件表含 Kill Zone', ev.some((e)=>e.cat==='killzones'));
+  check('事件表含新闻', ev.some((e)=>e.cat==='news'));
+  check('Kill Zone 有 5 个时段', SCHED_KZ.length===5);
+  check('盘口有 5 个时点', SCHED_SESSIONS.length===5);
+  check('每个事件都有北京日期', ev.every((e)=>/^\d{4}-\d{2}-\d{2}$/.test(e.bjDate)));
+  // 命中匹配：北京 3/16 08:00 命中亚盘开盘；90 秒窗口
+  const hit = matchScheduleEvents(ev, bjToUtc(2026,3,16,8,0)+10000);
+  check('北京08:00 命中亚盘开盘', hit.some((e)=>e.id==='sess_asia_open'));
+  check('命中窗口 90 秒外不触发', matchScheduleEvents(ev, bjToUtc(2026,3,16,8,0)+120000).length===0);
+  // 周末不推送盘口
+  const evWeekend = buildScheduleEvents(Date.UTC(2026,2,15,4,0)); // 3/15 周日 12:00 北京
+  const satSessions = evWeekend.filter((e)=>e.cat==='sessions'&&schedBjDate(e.at)==='2026-03-15');
+  check('周日无盘口事件', satSessions.length===0);
+  // 自定义新闻并入
+  const ev2 = withCustomNews(ev.slice(), { schedule:{ customNews:[{date:'2026-12-10',hh:20,mm:30,title:'CPI'}] } });
+  check('自定义新闻并入事件表', ev2.some((e)=>e.title==='CPI'&&e.cat==='news'));
+  check('自定义新闻时间=北京20:30', new Date(ev2.find((e)=>e.title==='CPI').at).toISOString()==='2026-12-10T12:30:00.000Z');
+  // 管理接口：schedule 保存/读取/测试
+  const kvS = fakeKVWithCfg([{ id:'wxpusher_main', name:'WxPusher', type:'wxpusher', enabled:true, config:{ appToken:'AT_x', uids:'UID_a' } }], {});
+  const eS = makeEnv(kvS);
+  const sSet = await worker.fetch(new Request(`${ORIGIN}/admin/api/schedule`, { method:'POST', headers:{'Content-Type':'application/json','X-Admin-Key':ADMIN}, body:JSON.stringify({ enabled:true, targetId:'wxpusher_main', sessions:true, killzones:false, news:true, customNews:[{date:'2026-12-10',hh:20,mm:30,title:'CPI 测试'}] }) }), eS);
+  check('提醒设置保存返回 ok', sSet.status===200 && (await sSet.clone().json()).ok===true);
+  const stS = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state`, { headers:{'X-Admin-Key':ADMIN} }), eS)).json();
+  check('state 返回 schedule 配置', stS.schedule && stS.schedule.targetId==='wxpusher_main' && stS.schedule.killzones===false);
+  check('自定义新闻落库', stS.schedule.customNews.length===1 && stS.schedule.customNews[0].title==='CPI 测试');
+  // 导出包含 schedule
+  const exS = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/export`, { headers:{'X-Admin-Key':ADMIN} }), eS)).json();
+  check('导出含 schedule 字段', exS.schedule && exS.schedule.targetId==='wxpusher_main');
 }
 
 // ---------------- 汇报 ----------------
