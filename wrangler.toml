@@ -24,5 +24,13 @@ id = "68597b59047347daa3e04a04d5a3e198"
 # 代价是没有控制台（无法在线增删目标、看不到推送日志）。
 # TARGETS = '[{"id":"a","name":"我的Bark","type":"bark","enabled":true,"config":{"key":"xxxx"}}]'
 
+# 前端：Vue 3 + Vite 构建到 ./dist，由 Workers 静态资源托管
+# /admin 与 /login 走 SPA 回退；API 与推送路径优先交给 Worker 处理。
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/", "/admin/api/*", "/push/*", "/notify/*", "/webhook/*", "/health", "/i/*"]
+
 [observability]
 enabled = true

@@ -599,17 +599,9 @@ section('独立登录页与会话');
   const sess = await mod.makeSession(env);
   const withCookie = (path) => new Request(`${ORIGIN}${path}`, { headers: { Cookie: 'pr_session=' + sess } });
   check('会话可访问管理 API', (await worker.fetch(withCookie('/admin/api/state'), env)).status === 200);
-  check('会话可访问控制台页面', (await worker.fetch(withCookie('/admin'), env)).status === 200);
-
-  const noSess = await worker.fetch(new Request(`${ORIGIN}/admin`), env);
-  check('未登录访问控制台跳转登录页',
-    noSess.status === 302 && (noSess.headers.get('Location') || '').endsWith('/login'), String(noSess.status));
-
-  const loginPage = await worker.fetch(new Request(`${ORIGIN}/login`), env);
-  const loginHtml = await loginPage.text();
-  check('登录页独立可访问', loginPage.status === 200 && (loginPage.headers.get('Content-Type') || '').includes('text/html'));
-  check('登录页有密码框与移动端适配',
-    loginHtml.includes('type="password"') && loginHtml.includes('@media') && loginHtml.includes('viewport'));
+  const noAssets = await worker.fetch(new Request(`${ORIGIN}/admin`), env);
+  check('控制台/登录页已交由静态资源托管（Worker 不再内嵌 HTML）',
+    noAssets.status === 404 && (await worker.fetch(new Request(`${ORIGIN}/login`), env)).status === 404);
 
   const forged = await mod.verifySession(env, new Request(ORIGIN, { headers: { Cookie: 'pr_session=' + sess.slice(0, -1) + 'X' } }));
   check('伪造签名的会话被拒', forged === false);
@@ -670,10 +662,16 @@ section('敏感字段标记与移动端');
   check('corpsecret 标记为敏感', st.types.wecom_app.fields.some((f) => f.key === 'corpsecret' && f.sensitive));
   check('非凭据字段不标记', st.types.telegram.fields.find((f) => f.key === 'chat_id').sensitive === false);
 
-  const html = await (await worker.fetch(new Request(`${ORIGIN}/admin`, { headers: { 'X-Admin-Key': ADMIN } }), env)).text();
-  check('控制台有敏感字段打码函数', html.includes('function mask(') && html.includes('type="password"'));
-  check('控制台有单列移动端布局', html.includes('@media(max-width:640px)') && html.includes('grid-template-columns:1fr'));
-  check('控制台移除手工输入令牌框', !html.includes('placeholder="ADMIN_TOKEN"'));
+  const srcRoot = path.join(__dirname, '..');
+  const webAdmin = fs.readFileSync(path.join(srcRoot, 'web', 'src', 'views', 'Admin.vue'), 'utf8');
+  const webStore = fs.readFileSync(path.join(srcRoot, 'web', 'src', 'store.js'), 'utf8');
+  const webCss = fs.readFileSync(path.join(srcRoot, 'web', 'src', 'style.css'), 'utf8');
+  check('Vue 控制台存在并拆分为组件', webAdmin.includes('<KeysSection') && webAdmin.includes('<TargetsSection'));
+  check('前端有敏感字段打码函数', webStore.includes('export function mask('));
+  check('前端有单列移动端布局', webCss.includes('@media(max-width:640px)') && webCss.includes('grid-template-columns:1fr'));
+  const wranglerCfg = fs.readFileSync(path.join(srcRoot, 'wrangler.toml'), 'utf8');
+  check('wrangler 配置静态资源与 Worker 优先路径',
+    wranglerCfg.includes('[assets]') && wranglerCfg.includes('directory = "./dist"') && wranglerCfg.includes('run_worker_first'));
 }
 
 // ---------------- 12. webhook 地址字段可填性 ----------------
@@ -695,10 +693,10 @@ section('webhook 地址字段可填性');
   check('state 标记 body 为 long 类型', st.types.custom.fields.find((f) => f.key === 'body').long === true);
   check('corpsecret 保持纯密钥（非 url/long）', st.types.wecom_app.fields.find((f) => f.key === 'corpsecret').url === false);
 
-  const html = await (await worker.fetch(new Request(`${ORIGIN}/admin`, { headers: { 'X-Admin-Key': ADMIN } }), env)).text();
-  check('渲染顺序 long > url > sensitive', html.indexOf('if(f.long)') < html.indexOf('else if(f.url)') && html.indexOf('else if(f.url)') < html.indexOf('else if(f.sensitive)'));
-  check('地址字段用可见文本框', html.includes('type="text" inputmode="url"') && html.includes('autocomplete="off"'));
-  check('长文本用 textarea', html.includes("rows=\"4\""));
+  const tpl = fs.readFileSync(path.join(__dirname, '..', 'web', 'src', 'components', 'TargetsSection.vue'), 'utf8');
+  check('渲染顺序 long > url > sensitive', tpl.indexOf('v-if="f.long"') < tpl.indexOf('v-else-if="f.url"') && tpl.indexOf('v-else-if="f.url"') < tpl.indexOf('v-else-if="f.sensitive"'));
+  check('地址字段用可见文本框', tpl.includes('type="text" inputmode="url"') && tpl.includes('autocomplete="off"'));
+  check('长文本用 textarea', tpl.includes('<textarea') && tpl.includes('rows="4"'));
 }
 
 // ---------------- 13. webhook 地址规范化 ----------------

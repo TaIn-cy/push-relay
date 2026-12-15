@@ -4,7 +4,7 @@
 > 一个 Webhook 入口，把同一条通知**并发扇出**到多个推送渠道 —— 跑在 Cloudflare Workers 上，无服务器、零依赖、单文件。
 
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
-[![Tests](https://img.shields.io/badge/tests-245%20passed-brightgreen)](#本地开发与测试)
+[![Tests](https://img.shields.io/badge/tests-243%20passed-brightgreen)](#本地开发与测试)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 ---
@@ -64,8 +64,10 @@ npx wrangler kv namespace create KV
 npx wrangler secret put PUSH_SECRET    # 推送地址里的口令，随便一串随机字符
 npx wrangler secret put ADMIN_TOKEN    # 控制台登录口令
 
-# 3. 部署
+# 3. 构建前端（Vue 3 + Vite → dist/）并部署（含 Workers Assets）
+npm run build
 npx wrangler deploy
+# 或一步：npm run deploy
 ```
 
 部署完会输出一个 `https://<worker名>.<你的子域>.workers.dev` 地址。
@@ -75,6 +77,7 @@ npx wrangler deploy
 1. **建 KV**：`Workers & Pages` → `KV` → `Create namespace`，名字如 `push-relay`
 2. **建 Worker**：`Workers & Pages` → `Create application` → `Create Worker`，命名后 `Deploy`
 3. **粘代码**：进该 Worker → `Edit code`，把 [src/index.js](src/index.js) 全文粘进去 → `Deploy`
+   > 前端（`web/` 的 Vue 3 应用）需要通过 `npm run build` 构建后由 **Workers Assets** 上传，控制台手动粘代码无法带上静态资源；建议用方式一部署。
 4. **绑 KV**：`Settings` → `Variables and Secrets` → `KV Namespace Bindings` → 添加，变量名必须是 **`KV`**，选第 1 步建的空间
 5. **加密钥**：同一页面 → `Add` → 类型选 `Secret`，分别加 `PUSH_SECRET` 和 `ADMIN_TOKEN`
 6. 重新 `Deploy` 使绑定生效
@@ -374,9 +377,13 @@ Body 模板**留空**时发默认 JSON：`{"title":…,"content":…,"image_url"
 ## 本地开发与测试
 
 ```bash
-npm test          # 245 项断言：桩掉网络与 KV，验证每个适配器真正发出的请求
-npx wrangler dev  # 本地跑，含真实 KV 模拟
+npm test          # 243 项断言：桩掉网络与 KV，验证每个适配器真正发出的请求
+npm run build     # 构建 Vue 3 前端（web/ → dist/）
+npm run dev:web   # 前端开发服务器（Vite）
+npx wrangler dev  # 本地跑 Worker，含真实 KV 模拟
 ```
+
+前端：`web/` 使用 **Vue 3 + Vite**，入口 `web/src/main.js`；`src/` 为视图与组件（登录页、控制台、目标/密钥/模板/日志分区与弹窗双对话框）。构建产物输出到 `dist/`，由 `wrangler.toml` 的 `[assets]` 绑定为 Workers 静态资源，`/admin`、`/login` 走 SPA 回退，API 与推送路径由 Worker 处理。
 
 `test/run.mjs` 覆盖：五种入站载荷解析、15 个适配器的请求体正确性（企业微信 image 的 MD5/base64 与真实 PNG **逐字节比对**）、通用转发的全部占位符与按需图片托管、标题规则（{num} 抓数字）、消息模板渲染、分组路由（路径/query/关键词三种方式）、多密钥（鉴权/独立模板/默认分组/加密存储/管理接口）、登录会话与配置加密、webhook 地址字段可填性（地址框/长文本框/敏感框分类）、企微飞书地址规范化与校验、投递超时与重试、日志分片与清空、目标健康状态、鉴权收紧、配置导出导入、管理操作、边界容错。**不需要任何真实平台密钥**，也不产生外网请求。
 
