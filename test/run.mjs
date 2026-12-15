@@ -13,7 +13,7 @@ const TMP = path.join(__dirname, '_worker_under_test.mjs');
 
 // 复制一份并额外导出内部函数，便于直接断言
 fs.writeFileSync(TMP, fs.readFileSync(SRC, 'utf8')
-  + '\nexport { md5, parseIncoming, makeSession, verifySession, sealConfig, unsealConfig, isSensitiveField, isUrlField, isLongField, normalizeWebhook, renderTemplate, extractNums, applyTitleRules, applyMessageTemplate, detectGroupByRules, targetGroups, checkSecret, matchKey, groupFromUrl, fetchOut, fetchOnce, recordHealth, usDstAt, nyToUtc, bjToUtc, schedBjDate, schedFirstFriday, schedNthWeekday, buildScheduleEvents, matchScheduleEvents, withCustomNews, SCHED_SESSIONS, SCHED_KZ, SCHED_FOMC_2026 };\n');
+  + '\nexport { md5, parseIncoming, makeSession, verifySession, sealConfig, unsealConfig, isSensitiveField, isUrlField, isLongField, normalizeWebhook, renderTemplate, extractNums, applyTitleRules, applyMessageTemplate, detectGroupByRules, targetGroups, checkSecret, matchKey, groupFromUrl, fetchOut, fetchOnce, recordHealth };\n');
 const mod = await import('file://' + TMP.replace(/\\/g, '/'));
 const worker = mod.default;
 
@@ -887,8 +887,10 @@ section('多密钥：鉴权 / 隔离配置 / 管理');
   const jK1 = await rK1.json();
   check('密钥k1使用自己的正文模板（非全局）', seen.some((s) => String(s.body).includes('【价格】') && !String(s.body).includes('【全局】')), JSON.stringify(seen.map((s) => s.body)));
   const stateAfter = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state`, { headers: { 'X-Admin-Key': ADMIN } }), env)).json();
-  check('密钥k1标题规则生效（日志记录改写后标题）', stateAfter.logs[0] && stateAfter.logs[0].title === '低于47472.43', stateAfter.logs[0] && stateAfter.logs[0].title);
-  check('日志记录密钥来源', stateAfter.logs[0] && stateAfter.logs[0].keyName === '价格监控', stateAfter.logs[0] && stateAfter.logs[0].keyName);
+  // 同一毫秒内两条推送的日志 key 后缀随机，logs[0] 不保证是 k1；按 keyName 精确定位。
+  const k1Log = (stateAfter.logs || []).find((l) => l && l.keyName === '价格监控');
+  check('密钥k1标题规则生效（日志记录改写后标题）', k1Log && k1Log.title === '低于47472.43', k1Log && k1Log.title);
+  check('日志记录密钥来源', !!k1Log, k1Log && k1Log.keyName);
   check('响应回传密钥名', jK1.key === '价格监控', String(jK1.key));
 
   seen.length = 0;
@@ -1008,57 +1010,6 @@ section('优化项');
   check('清空后 log: 分片全部删除', logKeysAfter.length === 0, String(logKeysAfter.length));
   const stLClear = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state`, { headers: { 'X-Admin-Key': ADMIN } }), eL)).json();
   check('清空后 state 日志为空', stLClear.logs.length === 0, String(stLClear.logs.length));
-}
-
-// ---------------- 交易提醒定时引擎 ----------------
-{
-  const { usDstAt, nyToUtc, bjToUtc, schedBjDate, schedFirstFriday, buildScheduleEvents, matchScheduleEvents, withCustomNews, SCHED_SESSIONS, SCHED_KZ, SCHED_FOMC_2026 } = mod;
-  // 美国夏令时边界
-  check('美夏令时：3/7 冬 / 3/9 夏', !usDstAt(Date.UTC(2026,2,7,12)) && usDstAt(Date.UTC(2026,2,9,12)));
-  check('美夏令时：11/1 切换', usDstAt(Date.UTC(2026,10,1,5)) && !usDstAt(Date.UTC(2026,10,1,7)));
-  // 时区换算
-  check('北京08:00=UTC00:00', new Date(bjToUtc(2026,3,15,8,0)).toISOString()==='2026-03-15T00:00:00.000Z');
-  check('北京20:30=UTC12:30', new Date(bjToUtc(2026,3,15,20,30)).toISOString()==='2026-03-15T12:30:00.000Z');
-  check('纽约07:00夏令=UTC11:00', new Date(nyToUtc(2026,7,15,7,0)).toISOString()==='2026-07-15T11:00:00.000Z');
-  check('纽约07:00冬令=UTC12:00', new Date(nyToUtc(2026,1,15,7,0)).toISOString()==='2026-01-15T12:00:00.000Z');
-  // 非农第一个周五
-  check('2026-01 非农=2日', schedFirstFriday(2026,1)===2);
-  check('2026-12 非农=4日', schedFirstFriday(2026,12)===4);
-  check('2026-02 非农=6日', schedFirstFriday(2026,2)===6);
-  // FOMC 表 8 次且都在 2026
-  check('FOMC 2026 共 8 次', SCHED_FOMC_2026.length===8);
-  check('FOMC 表全为 2026', SCHED_FOMC_2026.every((d)=>d.startsWith('2026-')));
-  // 事件表分类齐全
-  const ev = buildScheduleEvents(Date.UTC(2026,2,16,12,0));
-  check('事件表含盘口', ev.some((e)=>e.cat==='sessions'));
-  check('事件表含 Kill Zone', ev.some((e)=>e.cat==='killzones'));
-  check('事件表含新闻', ev.some((e)=>e.cat==='news'));
-  check('Kill Zone 有 5 个时段', SCHED_KZ.length===5);
-  check('盘口有 5 个时点', SCHED_SESSIONS.length===5);
-  check('每个事件都有北京日期', ev.every((e)=>/^\d{4}-\d{2}-\d{2}$/.test(e.bjDate)));
-  // 命中匹配：北京 3/16 08:00 命中亚盘开盘；90 秒窗口
-  const hit = matchScheduleEvents(ev, bjToUtc(2026,3,16,8,0)+10000);
-  check('北京08:00 命中亚盘开盘', hit.some((e)=>e.id==='sess_asia_open'));
-  check('命中窗口 90 秒外不触发', matchScheduleEvents(ev, bjToUtc(2026,3,16,8,0)+120000).length===0);
-  // 周末不推送盘口
-  const evWeekend = buildScheduleEvents(Date.UTC(2026,2,15,4,0)); // 3/15 周日 12:00 北京
-  const satSessions = evWeekend.filter((e)=>e.cat==='sessions'&&schedBjDate(e.at)==='2026-03-15');
-  check('周日无盘口事件', satSessions.length===0);
-  // 自定义新闻并入
-  const ev2 = withCustomNews(ev.slice(), { schedule:{ customNews:[{date:'2026-12-10',hh:20,mm:30,title:'CPI'}] } });
-  check('自定义新闻并入事件表', ev2.some((e)=>e.title==='CPI'&&e.cat==='news'));
-  check('自定义新闻时间=北京20:30', new Date(ev2.find((e)=>e.title==='CPI').at).toISOString()==='2026-12-10T12:30:00.000Z');
-  // 管理接口：schedule 保存/读取/测试
-  const kvS = fakeKVWithCfg([{ id:'wxpusher_main', name:'WxPusher', type:'wxpusher', enabled:true, config:{ appToken:'AT_x', uids:'UID_a' } }], {});
-  const eS = makeEnv(kvS);
-  const sSet = await worker.fetch(new Request(`${ORIGIN}/admin/api/schedule`, { method:'POST', headers:{'Content-Type':'application/json','X-Admin-Key':ADMIN}, body:JSON.stringify({ enabled:true, targetId:'wxpusher_main', sessions:true, killzones:false, news:true, customNews:[{date:'2026-12-10',hh:20,mm:30,title:'CPI 测试'}] }) }), eS);
-  check('提醒设置保存返回 ok', sSet.status===200 && (await sSet.clone().json()).ok===true);
-  const stS = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/state`, { headers:{'X-Admin-Key':ADMIN} }), eS)).json();
-  check('state 返回 schedule 配置', stS.schedule && stS.schedule.targetId==='wxpusher_main' && stS.schedule.killzones===false);
-  check('自定义新闻落库', stS.schedule.customNews.length===1 && stS.schedule.customNews[0].title==='CPI 测试');
-  // 导出包含 schedule
-  const exS = await (await worker.fetch(new Request(`${ORIGIN}/admin/api/export`, { headers:{'X-Admin-Key':ADMIN} }), eS)).json();
-  check('导出含 schedule 字段', exS.schedule && exS.schedule.targetId==='wxpusher_main');
 }
 
 // ---------------- 汇报 ----------------

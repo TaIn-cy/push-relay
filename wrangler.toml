@@ -24,9 +24,5 @@ id = "68597b59047347daa3e04a04d5a3e198"
 # 代价是没有控制台（无法在线增删目标、看不到推送日志）。
 # TARGETS = '[{"id":"a","name":"我的Bark","type":"bark","enabled":true,"config":{"key":"xxxx"}}]'
 
-# 交易时段提醒：每分钟触发一次，代码内精确匹配事件时刻（北京时间盘口 + 纽约时间 Kill Zone/新闻）
-[triggers]
-crons = ["* * * * *"]
-
 [observability]
 enabled = true

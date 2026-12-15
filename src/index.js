@@ -741,8 +741,6 @@ const LOG_TTL_SEC = 7 * 24 * 3600; // 日志保留 7 天
 const healthKey = (id) => 'health:' + id;
 
 const DEFAULT_SETTINGS = { hostImage: true, imageTtl: 3600, maxLogs: 50, msgTemplate: '', routeRules: '', titleRules: '' };
-// 交易提醒默认配置：默认开启，推送到首个/指定目标；三类提醒全开，无自定义新闻。
-const DEFAULT_SCHEDULE = { enabled: true, targetId: '', sessions: true, killzones: true, news: true, customNews: [] };
 // 单个推送密钥的独立配置（叠加在全局 settings 之上）。主密钥用 PUSH_SECRET 环境变量 + 全局 settings，
 // 不进这个数组；这里只放用户额外添加的密钥，因此旧配置没有此字段时完全兼容。
 const DEFAULT_KEY_FIELDS = { name: '', enabled: true, groups: '', msgTemplate: '', titleRules: '', routeRules: '' };
@@ -768,8 +766,6 @@ async function loadConfig(env) {
     .filter((k) => k && typeof k === 'object' && k.secret)
     .map((k) => ({ ...DEFAULT_KEY_FIELDS, ...k, secret: String(k.secret) }));
   cfg.settings = { ...DEFAULT_SETTINGS, ...(cfg.settings || {}) };
-  cfg.schedule = { ...DEFAULT_SCHEDULE, ...(cfg.schedule || {}) };
-  if (!Array.isArray(cfg.schedule.customNews)) cfg.schedule.customNews = [];
   return cfg;
 }
 
@@ -1101,198 +1097,6 @@ async function fanOut(env, msg, origin, explicitGroup, keyCfg) {
   };
 }
 
-// ============================ 交易时段提醒（定时引擎） ============================
-// 全部时刻为「事件本地时间」，运行时换算成 UTC 与当前时间比对。
-// 盘口用固定北京时间（UTC+8，无夏令时）；Kill Zone / 新闻按纽约时间定义，
-// 通过 usDstAt() 自动处理美国夏令时（EDT=UTC-4 / EST=UTC-5），无需外部 API。
-
-const SCHED_SESSIONS = [
-  { id: 'sess_asia_open', cat: 'sessions', h: 8, m: 0, title: '亚盘开盘 · XAUUSD', body: '亚洲时段开始（北京时间 08:00），关注日内高低点形成。' },
-  { id: 'sess_eu_open', cat: 'sessions', h: 15, m: 0, title: '亚盘收盘 / 欧盘开盘 · XAUUSD', body: '亚洲时段结束、伦敦时段开始（北京时间 15:00），波动通常放大。' },
-  { id: 'sess_eu_close', cat: 'sessions', h: 20, m: 0, title: '欧盘收盘 · XAUUSD', body: '伦敦时段结束（北京时间 20:00），等待美盘接力。' },
-  { id: 'sess_us_open', cat: 'sessions', h: 20, m: 30, title: '美盘开盘 · XAUUSD', body: '纽约时段开始（北京时间 20:30），当日波动高峰将至。' },
-  { id: 'sess_us_close', cat: 'sessions', h: 4, m: 0, title: '美盘收盘 · XAUUSD', body: '纽约时段结束（北京时间 04:00），日内交易接近尾声。' },
-];
-
-// ICT Kill Zone：纽约本地时间，提醒点在时段「开始」时刻。
-const SCHED_KZ = [
-  { id: 'kz_asia', cat: 'killzones', h: 20, m: 0, title: '亚洲 Kill Zone 开启', body: '亚洲 Kill Zone（纽约 20:00）开始，留意隔夜流动性扫单。' },
-  { id: 'kz_london', cat: 'killzones', h: 2, m: 0, title: '伦敦 Kill Zone 开启', body: '伦敦 Kill Zone（纽约 02:00）开始，欧洲机构资金入场。' },
-  { id: 'kz_ny_am', cat: 'killzones', h: 7, m: 0, title: '纽约 AM Kill Zone 开启', body: '纽约上午 Kill Zone（纽约 07:00）开始，全天流动性高峰窗口。' },
-  { id: 'kz_lon_close', cat: 'killzones', h: 10, m: 0, title: '伦敦收盘 Kill Zone 开启', body: '伦敦收盘 Kill Zone（纽约 10:00）开始。' },
-  { id: 'kz_ny_pm', cat: 'killzones', h: 13, m: 30, title: '纽约 PM Kill Zone 开启', body: '纽约下午 Kill Zone（纽约 13:30）开始。' },
-];
-
-// 2026 FOMC 利率决议「决定日」（会议第二天，美东 14:00 公布）。跨年需更新此表。
-const SCHED_FOMC_2026 = ['2026-01-28', '2026-03-18', '2026-04-29', '2026-06-17', '2026-07-29', '2026-09-16', '2026-10-28', '2026-12-09'];
-
-/** 第 n 个星期几（weekday: 0=周日；month0: 0-based 月份） */
-function schedNthWeekday(y, month0, weekday, n) {
-  const first = new Date(Date.UTC(y, month0, 1)).getUTCDay();
-  return 1 + ((weekday - first + 7) % 7) + (n - 1) * 7;
-}
-
-/** 某个 UTC 时刻美国是否处于夏令时（3月第二个周日 07:00Z ~ 11月第一个周日 06:00Z） */
-function usDstAt(utcMs) {
-  const d = new Date(utcMs);
-  const y = d.getUTCFullYear();
-  const start = Date.UTC(y, 2, schedNthWeekday(y, 2, 0, 2), 7);
-  const end = Date.UTC(y, 10, schedNthWeekday(y, 10, 0, 1), 6);
-  return utcMs >= start && utcMs < end;
-}
-
-/** 纽约本地时刻 → UTC 毫秒 */
-function nyToUtc(y, mo, d, hh, mm) {
-  const dst = usDstAt(Date.UTC(y, mo - 1, d, 12));
-  return Date.UTC(y, mo - 1, d, hh + (dst ? 4 : 5), mm);
-}
-
-/** 北京本地时刻 → UTC 毫秒 */
-function bjToUtc(y, mo, d, hh, mm) {
-  return Date.UTC(y, mo - 1, d, hh - 8, mm);
-}
-
-/** 某 UTC 时刻对应的北京日期 YYYY-MM-DD（用于当天去重） */
-function schedBjDate(utcMs) {
-  return new Date(utcMs + 8 * 3600e3).toISOString().slice(0, 10);
-}
-
-/** 每月第一个周五的日号（mo 为 1-based） */
-function schedFirstFriday(y, mo) {
-  return schedNthWeekday(y, mo - 1, 5, 1);
-}
-
-/**
- * 生成 now 前后各 2 天内的所有提醒事件（绝对 UTC 时间戳）。
- * 遍历多天是因为美盘收盘/部分 Kill Zone/FOMC 会落在北京次日凌晨。
- */
-function buildScheduleEvents(nowMs) {
-  const base = new Date(nowMs);
-  const y0 = base.getUTCFullYear(), m0 = base.getUTCMonth(), d0 = base.getUTCDate();
-  const out = [];
-  const push = (e) => out.push({ ...e, at: e.at, bjDate: schedBjDate(e.at) });
-
-  for (let delta = -2; delta <= 2; delta++) {
-    const b = new Date(Date.UTC(y0, m0, d0 + delta));
-    const y = b.getUTCFullYear(), mo = b.getUTCMonth() + 1, d = b.getUTCDate();
-
-    // 盘口：按北京工作日（周一~周五）
-    const bjDow = b.getUTCDay();
-    if (bjDow >= 1 && bjDow <= 5) {
-      SCHED_SESSIONS.forEach((s) => push({ ...s, at: bjToUtc(y, mo, d, s.h, s.m) }));
-    }
-
-    // Kill Zone / 初请：按纽约工作日（用当日正午判定星期，避开夏令时边界）
-    const nyDow = new Date(nyToUtc(y, mo, d, 12, 0)).getUTCDay();
-    if (nyDow >= 1 && nyDow <= 5) {
-      SCHED_KZ.forEach((k) => push({ ...k, at: nyToUtc(y, mo, d, k.h, k.m) }));
-    }
-    if (nyDow === 4) {
-      push({ id: 'news_claims', cat: 'news', title: '初请失业金人数公布', body: '美国初请失业金人数（纽约 08:30），注意短时波动。', at: nyToUtc(y, mo, d, 8, 30) });
-    }
-  }
-
-  // 非农：当月第一个周五 08:30 ET（本月与上个月各算一次，覆盖跨月）
-  for (let delta = -1; delta <= 1; delta++) {
-    const b = new Date(Date.UTC(y0, m0 + delta, 1));
-    const y = b.getUTCFullYear(), mo = b.getUTCMonth() + 1;
-    push({ id: 'news_nfp_' + y + '-' + mo, cat: 'news', title: '非农 NFP 公布', body: '美国非农就业数据（纽约 08:30），高影响事件，注意滑点与剧烈波动。', at: nyToUtc(y, mo, schedFirstFriday(y, mo), 8, 30) });
-  }
-
-  // FOMC：2026 固定表，纽约 14:00 公布
-  for (const ds of SCHED_FOMC_2026) {
-    const [y, mo, d] = ds.split('-').map(Number);
-    push({ id: 'news_fomc_' + ds, cat: 'news', title: 'FOMC 利率决议', body: '美联储 FOMC 利率决议 + 鲍威尔发布会（纽约 14:00），高影响事件。', at: nyToUtc(y, mo, d, 14, 0) });
-  }
-
-  // 用户在配置里自定义的带日期新闻（如 CPI）：{ id, date:'YYYY-MM-DD', hh, mm, title, body }（纽约时间，默认 08:30）
-  return out;
-}
-
-/** 把自定义新闻事件（北京时间 date + hh:mm）并入事件表 */
-function withCustomNews(events, cfg) {
-  const list = cfg.schedule && Array.isArray(cfg.schedule.customNews) ? cfg.schedule.customNews : [];
-  for (const n of list) {
-    if (!n || !/^\d{4}-\d{2}-\d{2}$/.test(String(n.date || ''))) continue;
-    const [y, mo, d] = String(n.date).split('-').map(Number);
-    const hh = Number(n.hh || 20), mm = Number(n.mm || 30); // 默认北京时间 20:30
-    const at = bjToUtc(y, mo, d, hh, mm);
-    events.push({ id: 'news_custom_' + n.date + '_' + hh + '' + mm, cat: 'news',
-      title: String(n.title || '重要新闻提醒'), body: String(n.body || ''), at, bjDate: schedBjDate(at) });
-  }
-  return events;
-}
-
-/** 当前时刻命中的事件（触发后 90 秒内到达均算，靠去重避免重复） */
-function matchScheduleEvents(events, nowMs) {
-  return events.filter((e) => e.at <= nowMs && nowMs - e.at < 90 * 1000);
-}
-
-/** 投递一条提醒到指定目标（不经 fanOut，避免套用告警的标题规则/正文模板） */
-async function deliverReminder(env, cfg, targetId, msg) {
-  const list = (cfg.targets || []).filter((t) => t.enabled !== false);
-  const t = list.find((x) => x.id === targetId) || list[0];
-  if (!t) return { ok: false, detail: '无可用推送目标' };
-  const ad = ADAPTERS[t.type];
-  if (!ad) return { ok: false, detail: '未知目标类型 ' + t.type };
-  const ctx = { origin: '', async hostImage() { return null; } };
-  try {
-    const r = await ad.send(t.config || {}, msg, ctx);
-    return { ok: !!r.ok, detail: r.detail || '', target: t.name || t.id, targetId: t.id };
-  } catch (e) {
-    return { ok: false, detail: String((e && e.message) || e) };
-  }
-}
-
-/** 去重：同一事件同一北京日期只发一次 */
-async function schedShouldSend(env, eventId, bjDate) {
-  if (!env.KV) return true;
-  const k = 'sched:' + bjDate + ':' + eventId;
-  try {
-    if (await env.KV.get(k)) return false;
-    await env.KV.put(k, '1', { expirationTtl: 3 * 86400 });
-    return true;
-  } catch { return true; }
-}
-
-/** Cron 主流程 */
-async function runSchedule(env) {
-  const cfg = await loadConfig(env);
-  const sc = cfg.schedule || {};
-  const now = Date.now();
-  let events = buildScheduleEvents(now);
-  events = withCustomNews(events, cfg);
-  const hits = matchScheduleEvents(events, now);
-  // 心跳：每次 cron 触发都留痕（含命中详情），便于排障确认触发与匹配链路
-  try {
-    if (env.KV) await env.KV.put('sched:lastrun', JSON.stringify({
-      at: new Date(now).toISOString(), enabled: sc.enabled, enabledCats: { sessions: sc.sessions, killzones: sc.killzones, news: sc.news },
-      customCount: (cfg.schedule && cfg.schedule.customNews || []).length,
-      hits: hits.map((e) => ({ id: e.id, cat: e.cat, title: e.title, at: new Date(e.at).toISOString() })),
-    }), { expirationTtl: 600 });
-  } catch { /* 心跳失败不影响主流程 */ }
-  if (!sc.enabled) return { skipped: 'disabled' };
-  const results = [];
-  for (const e of hits) {
-    if (sc[e.cat] === false) continue; // 分类开关
-    const should = await schedShouldSend(env, e.id, e.bjDate);
-    if (!should) continue;
-    const msg = { title: e.title, content: e.body, text: e.title + '\n' + e.body, image: null };
-    const r = await deliverReminder(env, cfg, sc.targetId, msg);
-    results.push({ id: e.id, ...r });
-    await appendLog(env, { at: Date.now(), type: 'schedule', title: e.title, detail: r.detail, ok: r.ok, target: r.target || '' });
-  }
-  // 心跳追加投递结果，便于排障
-  try {
-    if (env.KV) {
-      const prev = JSON.parse((await env.KV.get('sched:lastrun')) || '{}');
-      prev.results = results;
-      await env.KV.put('sched:lastrun', JSON.stringify(prev), { expirationTtl: 600 });
-    }
-  } catch { /* ignore */ }
-  return { hits: results };
-}
-
 // ============================ 路由 ============================
 
 // 从各处提取候选密钥：路径第一段（/push/<secret>/<group>）、query、header、Bearer。
@@ -1389,10 +1193,6 @@ function normalizeWebhook(raw, allowedHosts) {
 }
 
 export default {
-  // Cron 定时触发：交易时段 / Kill Zone / 重大新闻提醒
-  async scheduled(controller, env, ctx) {
-    ctx.waitUntil(runSchedule(env));
-  },
   async fetch(request, env) {
     const url = new URL(request.url);
     const origin = `${url.protocol}//${url.host}`;
@@ -1476,68 +1276,8 @@ export default {
         );
         return json({
           targets: cfg.targets, settings: cfg.settings, types, logs, keys: cfg.keys, health,
-          schedule: cfg.schedule,
-          schedLastRun: env.KV ? await env.KV.get('sched:lastrun') : null,
           pushPath: `/push/${env.PUSH_SECRET || '<未设置密钥>'}`,
         });
-      }
-      // 交易提醒配置保存
-      if (url.pathname === '/admin/api/schedule' && request.method === 'POST') {
-        const body = await request.json().catch(() => ({}));
-        const sc = { ...cfg.schedule };
-        if (typeof body.enabled === 'boolean') sc.enabled = body.enabled;
-        if (typeof body.targetId === 'string') sc.targetId = body.targetId;
-        ['sessions', 'killzones', 'news'].forEach((k) => {
-          if (typeof body[k] === 'boolean') sc[k] = body[k];
-        });
-        if (Array.isArray(body.customNews)) {
-          sc.customNews = body.customNews
-            .filter((n) => n && /^\d{4}-\d{2}-\d{2}$/.test(String(n.date || '')))
-            .slice(0, 50)
-            .map((n) => ({
-              date: String(n.date),
-              hh: Math.max(0, Math.min(23, Number(n.hh) || 0)),
-              mm: Math.max(0, Math.min(59, Number(n.mm) || 0)),
-              title: String(n.title || '重要新闻提醒').slice(0, 80),
-              body: String(n.body || '').slice(0, 300),
-            }));
-        }
-        cfg.schedule = sc;
-        await saveConfig(env, cfg);
-        return json({ ok: true, schedule: cfg.schedule });
-      }
-      // 交易提醒：手动执行一次调度检查（管理员排障用，返回本次命中与投递结果）
-      if (url.pathname === '/admin/api/schedule/run' && request.method === 'POST') {
-        const now = Date.now();
-        const sc = cfg.schedule || {};
-        const events = withCustomNews(buildScheduleEvents(now), cfg);
-        const hits = matchScheduleEvents(events, now);
-        const delivered = [];
-        if (sc.enabled !== false) {
-          for (const e of hits) {
-            if (sc[e.cat] === false) continue;
-            if (!(await schedShouldSend(env, e.id, e.bjDate))) continue;
-            const msg = { title: e.title, content: e.body, text: e.title + '\n' + e.body, image: null };
-            const r = await deliverReminder(env, cfg, sc.targetId, msg);
-            delivered.push({ id: e.id, title: e.title, ok: r.ok, detail: r.detail });
-          }
-        }
-        return json({ ok: true, now: new Date(now).toISOString(), hitCount: hits.length,
-          hits: hits.map((e) => ({ id: e.id, cat: e.cat, title: e.title, at: new Date(e.at).toISOString(), enabled: sc[e.cat] !== false })),
-          delivered });
-      }
-      // 交易提醒：立即发送一条指定类型的示例，用于验证目标配置
-      if (url.pathname === '/admin/api/schedule/test' && request.method === 'POST') {
-        const body = await request.json().catch(() => ({}));
-        const samples = {
-          session: { title: '亚盘开盘 · XAUUSD', body: '亚洲时段开始（北京时间 08:00），关注日内高低点形成。' },
-          killzone: { title: '伦敦 Kill Zone 开启', body: '伦敦 Kill Zone（纽约 02:00）开始，欧洲机构资金入场。' },
-          news: { title: '非农 NFP 公布', body: '美国非农就业数据（纽约 08:30），这是一条测试提醒。' },
-        };
-        const s = samples[body.kind] || samples.session;
-        const msg = { title: s.title, content: s.body, text: s.title + '\n' + s.body, image: null };
-        const r = await deliverReminder(env, cfg, (cfg.schedule || {}).targetId, msg);
-        return json({ ok: r.ok, detail: r.detail, target: r.target || '' });
       }
       // 多密钥：保存自定义密钥数组（规范化字段，密钥 secret 保留原样，整包加密由 saveConfig 负责）
       if (url.pathname === '/admin/api/keys' && request.method === 'POST') {
@@ -1632,7 +1372,6 @@ export default {
           targets: cfg.targets,
           keys: cfg.keys,
           settings: cfg.settings,
-          schedule: cfg.schedule,
         };
         return jsonWithHeaders(payload, 200, { 'Cache-Control': 'no-store' });
       }
@@ -1677,31 +1416,9 @@ export default {
             }
           }
         }
-        const cleanSchedule = { ...DEFAULT_SCHEDULE };
-        if (body.schedule && typeof body.schedule === 'object') {
-          const s = body.schedule;
-          if (typeof s.enabled === 'boolean') cleanSchedule.enabled = s.enabled;
-          if (typeof s.targetId === 'string') cleanSchedule.targetId = s.targetId;
-          ['sessions', 'killzones', 'news'].forEach((k) => {
-            if (typeof s[k] === 'boolean') cleanSchedule[k] = s[k];
-          });
-          if (Array.isArray(s.customNews)) {
-            cleanSchedule.customNews = s.customNews
-              .filter((n) => n && /^\d{4}-\d{2}-\d{2}$/.test(String(n.date || '')))
-              .slice(0, 50)
-              .map((n) => ({
-                date: String(n.date),
-                hh: Math.max(0, Math.min(23, Number(n.hh) || 0)),
-                mm: Math.max(0, Math.min(59, Number(n.mm) || 0)),
-                title: String(n.title || '重要新闻提醒').slice(0, 80),
-                body: String(n.body || '').slice(0, 300),
-              }));
-          }
-        }
         cfg.targets = cleanTargets;
         cfg.keys = cleanKeys;
         cfg.settings = cleanSettings;
-        cfg.schedule = cleanSchedule;
         await saveConfig(env, cfg);
         return json({ ok: true, targets: cleanTargets.length, keys: cleanKeys.length });
       }
@@ -1919,41 +1636,6 @@ const ADMIN_HTML = `<!DOCTYPE html>
   </div>
 
   <div class="card">
-    <h2>交易提醒 <span class="pill">XAUUSD · 周一至周五</span></h2>
-    <div class="hint" style="margin-bottom:10px">
-      定时推送盘口开收、ICT Kill Zone 与重大新闻。盘口按<b>北京时间</b>固定；Kill Zone / 新闻按<b>纽约时间</b>定义并自动处理美国夏令时。Cron 每分钟检查一次，同一事件当天只发一次。
-    </div>
-    <div class="grid">
-      <label>启用提醒</label>
-      <div><label class="inline"><input type="checkbox" id="sc_enabled"> 开启定时推送</label></div>
-      <label>推送目标</label>
-      <div><select id="sc_target"></select><div class="hint">留空默认推到第一个启用目标。建议用专用目标或密钥便于分组。</div></div>
-      <label>提醒类别</label>
-      <div>
-        <label class="inline"><input type="checkbox" id="sc_sessions"> 盘口开收（亚/欧/美盘）</label>
-        <label class="inline"><input type="checkbox" id="sc_killzones"> ICT Kill Zone（5 个时段开启）</label>
-        <label class="inline"><input type="checkbox" id="sc_news"> 重大新闻（非农/FOMC/初请）</label>
-      </div>
-    </div>
-    <details style="margin:10px 0">
-      <summary class="hint" style="cursor:pointer">内置时刻表（点击展开）</summary>
-      <div class="hint" style="line-height:1.9;margin-top:6px">
-        <b>盘口（北京）</b>：08:00 亚盘开盘 · 15:00 亚盘收/欧盘开 · 20:00 欧盘收 · 20:30 美盘开 · 04:00 美盘收<br>
-        <b>Kill Zone（纽约）</b>：20:00 亚洲 · 02:00 伦敦 · 07:00 纽约AM · 10:00 伦敦收 · 13:30 纽约PM<br>
-        <b>新闻</b>：非农=每月第一个周五 08:30 ET · FOMC=2026 年 8 次决定日 14:00 ET · 初请=每周四 08:30 ET
-      </div>
-    </details>
-    <label class="hint">自定义新闻（北京时间，每行一条：<code>YYYY-MM-DD HH:MM 标题</code>；如 CPI）</label>
-    <textarea id="sc_custom" rows="3" placeholder="2026-12-10 20:30 CPI 消费者物价指数&#10;2027-01-13 21:30 CPI 消费者物价指数"></textarea>
-    <div class="row" style="margin-top:10px;flex-wrap:wrap;gap:6px">
-      <button onclick="saveSchedule()">保存提醒设置</button>
-      <button class="ghost" onclick="testSchedule('session')">测试·盘口</button>
-      <button class="ghost" onclick="testSchedule('killzone')">测试·KZ</button>
-      <button class="ghost" onclick="testSchedule('news')">测试·新闻</button>
-    </div>
-  </div>
-
-  <div class="card">
     <h2>消息模板与路由</h2>
     <div class="grid">
       <label>标题规则</label>
@@ -2055,50 +1737,6 @@ const ADMIN_HTML = `<!DOCTYPE html>
 <script>
 var STATE=null, EDIT=null, KEYEDIT=null, REVEAL={}, KEYREVEAL={};
 
-// ---------- 交易提醒 ----------
-function fillSchedule(sc){
-  document.getElementById('sc_enabled').checked=sc.enabled!==false;
-  document.getElementById('sc_sessions').checked=sc.sessions!==false;
-  document.getElementById('sc_killzones').checked=sc.killzones!==false;
-  document.getElementById('sc_news').checked=sc.news!==false;
-  var ts=STATE.targets||[];
-  var sel=document.getElementById('sc_target');
-  sel.innerHTML='<option value="">（默认：第一个启用目标）</option>'
-    +ts.map(function(t){return '<option value="'+h(t.id)+'"'+((sc.targetId===t.id)?' selected':'')+'>'+h(t.name||t.type)+'</option>'}).join('');
-  var lines=(sc.customNews||[]).map(function(n){
-    var hh=String(n.hh||0).padStart(2,'0'), mm=String(n.mm||0).padStart(2,'0');
-    return n.date+' '+hh+':'+mm+' '+(n.title||'');
-  });
-  document.getElementById('sc_custom').value=lines.join('\n');
-}
-function parseCustomNews(txt){
-  return String(txt||'').split('\n').map(function(l){return l.trim()}).filter(Boolean).map(function(line){
-    var m=line.match(/^(\d{4}-\d{2}-\d{2})\s+(\d{1,2}):(\d{2})\s+(.+)$/);
-    if(!m) return null;
-    return {date:m[1],hh:Number(m[2]),mm:Number(m[3]),title:m[4].trim()};
-  }).filter(Boolean);
-}
-async function saveSchedule(){
-  var body={
-    enabled:document.getElementById('sc_enabled').checked,
-    targetId:document.getElementById('sc_target').value,
-    sessions:document.getElementById('sc_sessions').checked,
-    killzones:document.getElementById('sc_killzones').checked,
-    news:document.getElementById('sc_news').checked,
-    customNews:parseCustomNews(document.getElementById('sc_custom').value)
-  };
-  var r=await fetch(api('schedule'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  if(r.status===401){location.href='/login';return}
-  if(r.ok){var j=await r.json();STATE.schedule=j.schedule;setMsg('提醒设置已保存','ok')}
-  else setMsg('保存失败 HTTP '+r.status,'err');
-}
-async function testSchedule(kind){
-  setMsg('发送测试提醒...');
-  var r=await fetch(api('schedule/test'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind:kind})});
-  if(r.status===401){location.href='/login';return}
-  var j=await r.json().catch(function(){return{}});
-  setMsg(j.ok?('测试已推送 → '+(j.target||'目标')):('测试失败：'+(j.detail||('HTTP '+r.status))), j.ok?'ok':'err');
-}
 function h(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
 function api(q){return '/admin/api/'+q}
 function setMsg(s,cls){var e=document.getElementById('status');e.textContent=s||'';e.className='hint '+(cls||'')}
@@ -2117,7 +1755,6 @@ async function boot(){
     document.getElementById('set_rules').value=STATE.settings.routeRules||'';
     var sel=document.getElementById('f_type');
     sel.innerHTML=Object.keys(STATE.types).map(function(k){return '<option value="'+k+'">'+h(STATE.types[k].label)+'</option>'}).join('');
-    fillSchedule(STATE.schedule||{});
     renderKeys(); renderTargets(); renderLogs(STATE.logs);
     setMsg('已载入 · '+STATE.targets.length+' 个目标 / '+((STATE.keys||[]).length+1)+' 个密钥','ok');
   }catch(e){ setMsg('载入失败：'+e.message,'err') }
